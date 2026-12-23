@@ -19,7 +19,7 @@ public final class EasyTierProfile {
         String[] parts = cidr.trim().split("/", -1);
         if (parts.length != 2 || !parts[1].matches("[0-9]{1,2}")) throw new Exception("请填写手机虚拟 IPv4/前缀，例如 10.90.0.2/24");
         prefix = Integer.parseInt(parts[1]);
-        if (prefix < 8 || prefix > 30) throw new Exception("预览版支持 /8 至 /30 的虚拟子网");
+        if (prefix < 8 || prefix > 30) throw new Exception("虚拟子网前缀需在 /8 至 /30 之间");
         address = parts[0]; long ip = ipv4(address);
         long mask = (0xffffffffL << (32 - prefix)) & 0xffffffffL;
         long network = ip & mask;

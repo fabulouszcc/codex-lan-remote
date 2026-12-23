@@ -2,7 +2,7 @@
 
 Mac 版支持同一局域网和已经连通的虚拟网络，例如你自己运行的 EasyTier。电脑端需要本机的 ChatGPT 或 Codex 桌面应用及 Node.js 24。手机端使用 Android 版 Codex LAN Remote。
 
-Android 0.5.2-preview 在同一个 App 管理 Windows 和 Mac。用同签名的 APK 覆盖升级原版 Codex LAN，首次打开自动迁移原电脑的配对和 EasyTier 设置。不要先卸载原 App 或清除数据。
+Android 0.6.0 在同一个 App 管理 Windows 和 Mac。用同签名的 APK 覆盖升级原版 Codex LAN，首次打开自动迁移原电脑的配对和 EasyTier 设置。不要先卸载原 App 或清除数据。
 
 ## 打开并配对
 

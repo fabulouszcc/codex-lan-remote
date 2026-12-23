@@ -56,7 +56,11 @@ $taskTestClasses = @(Get-ChildItem -LiteralPath $taskTestRoot -Recurse -File -Fi
 if (!$taskTestClasses.Count) { throw '未找到 Android 单元测试' }
 & (Join-Path $JavaPath 'bin\java.exe') '-Dfile.encoding=UTF-8' -cp $taskClasspath org.junit.runner.JUnitCore @taskTestClasses
 if ($LASTEXITCODE -ne 0) { throw 'Android 状态逻辑测试失败' }
+$taskMetadata = Get-Content -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\output-metadata.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+$taskVersion = $taskMetadata.elements[0].versionName
+if ($taskVersion -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$') { throw 'Invalid Android version' }
+$taskApkName = "codex-lan-$taskVersion.apk"
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput 'codex-lan-0.5.2-preview.apk') -Force
-Write-Output (Join-Path $taskOutput 'codex-lan-0.5.2-preview.apk')
+Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput $taskApkName) -Force
+Write-Output (Join-Path $taskOutput $taskApkName)

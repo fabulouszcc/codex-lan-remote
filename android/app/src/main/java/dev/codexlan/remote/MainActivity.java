@@ -1848,7 +1848,7 @@ public final class MainActivity extends Activity {
         try (java.io.InputStream stream = getAssets().open("easytier-NOTICES.txt")) {
             java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(); byte[] bytes = new byte[8192]; int read;
             while ((read = stream.read(bytes)) != -1) buffer.write(bytes, 0, read);
-            TextView content = text("此预览使用 Moonlight V+ 仓库固定提交中的 EasyTier ARM64 原生库，未修改其二进制。\nhttps://github.com/qiin2333/moonlight-vplus/tree/799f50d6e7bd288cd69fe6df2081c9d9502c45b4\n\nEasyTier 上游：https://github.com/EasyTier/EasyTier\n\n" + buffer.toString("UTF-8"), 12, foreground);
+            TextView content = text("本应用使用 Moonlight V+ 仓库固定提交中的 EasyTier ARM64 原生库，未修改其二进制。\nhttps://github.com/qiin2333/moonlight-vplus/tree/799f50d6e7bd288cd69fe6df2081c9d9502c45b4\n\nEasyTier 上游：https://github.com/EasyTier/EasyTier\n\n" + buffer.toString("UTF-8"), 12, foreground);
             android.app.Dialog licenseDialog = new android.app.Dialog(this); LinearLayout licensePage = panel(licenseDialog, "来源与开源许可");
             ScrollView notice = new ScrollView(this); notice.addView(content); licensePage.addView(notice, new LinearLayout.LayoutParams(-1, 0, 1));
             fullWindow(licenseDialog.getWindow());

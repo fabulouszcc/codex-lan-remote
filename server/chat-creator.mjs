@@ -1,4 +1,5 @@
 import {spawn} from 'node:child_process';
+import {desktopVersion} from '../desktop/version.mjs';
 import {applyFirstTurnTitle, DEFAULT_CHAT_TITLE} from './auto-title.mjs';
 import {createInterface} from 'node:readline';
 import {resolveDesktopBinary} from './desktop-binary.mjs';
@@ -52,7 +53,7 @@ async function withServer(binaryPath, action) {
     });
   });
   try {
-    await request('initialize',{clientInfo:{name:'codex_lan_create',version:'0.5.0'},capabilities:{experimentalApi:true}});
+    await request('initialize',{clientInfo:{name:'codex_lan_create',version:desktopVersion || '0.0.0'},capabilities:{experimentalApi:true}});
     child.stdin.write('{"method":"initialized"}\n');
     return await action(request);
   } finally {

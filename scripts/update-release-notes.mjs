@@ -13,9 +13,16 @@ if (!repo) throw Error('Set GH_REPO or GITHUB_REPOSITORY');
 const gh = args => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const release = JSON.parse(gh(['api', `repos/${repo}/releases/tags/${tag}`]));
 const rows = [];
-for (const name of [`codex-lan-desktop-${version}${suffix}.zip`, `codex-lan-${version === '0.3.0' ? '0.2.4' : version}${suffix}.apk`]) {
+const packages = [
+  `codex-lan-${version === '0.3.0' ? '0.2.4' : version}${suffix}.apk`,
+  `codex-lan-desktop-${version}${suffix}.zip`
+];
+const mac = `codex-lan-desktop-${version}${suffix}-macos.zip`;
+const introduction = (await readFile(`docs/release-${version}.md`, 'utf8')).split('\n## SHA-256')[0].trimEnd();
+if (introduction.includes(mac) || release.assets.some(asset => asset.name === mac)) packages.push(mac);
+for (const name of packages) {
   const asset = release.assets.find(row => row.name === name);
-  if (!asset) continue;
+  if (!asset) throw Error(`Missing installation package: ${name}`);
   let digest = asset.digest?.match(/^sha256:([a-f0-9]{64})$/i)?.[1];
   if (!digest) {
     const response = await fetch(asset.browser_download_url);
@@ -26,9 +33,7 @@ for (const name of [`codex-lan-desktop-${version}${suffix}.zip`, `codex-lan-${ve
   }
   rows.push(`${digest.toLowerCase()}  ${name}`);
 }
-if (rows.length !== 2) throw Error('Both installation packages must exist before updating release notes');
-const introduction = (await readFile(`docs/release-${version}.md`, 'utf8')).split('\n## SHA-256')[0].trimEnd();
-const notes = `${introduction}\n\n## SHA-256\n\n下载后可使用以下 SHA-256 核对文件完整性：\n\n\`\`\`text\n${rows.join('\n')}\n\`\`\`\n`;
+const notes = `${introduction}\n\n## SHA-256\n\n下载后可用以下 SHA-256 核对文件完整性。\n\n\`\`\`text\n${rows.join('\n')}\n\`\`\`\n`;
 const file = join(tmpdir(), `codex-lan-release-notes-${process.pid}.md`);
 await writeFile(file, notes);
 gh(['release', 'edit', tag, '--repo', repo, '--notes-file', file]);

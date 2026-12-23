@@ -1,16 +1,24 @@
 # Codex LAN Remote
 
-[![正式版 0.5.0](https://img.shields.io/badge/正式版-0.5.0-green)](https://github.com/fabulouszcc/codex-lan-remote/releases/tag/v0.5.0)
+[![正式版 0.6.0](https://img.shields.io/badge/正式版-0.6.0-green)](https://github.com/fabulouszcc/codex-lan-remote/releases/tag/v0.6.0)
 
-在 Android 手机上继续操作电脑里的 Codex：发送任务、查看进度、处理审批，离开电脑也能跟进工作。
+在 Android 手机上继续电脑里的 Codex 对话，发送任务、查看进度、回答追问。一个 App 可以同时配对 Windows 和 Mac，每台电脑分别保存局域网地址和 EasyTier 组网设置。
 
-项目包含 **Android 客户端**和 **Windows / macOS 电脑端**，支持局域网直连和 EasyTier 异地组网。
+## 下载 0.6.0
 
-> **源码预览**　Android 0.5.2-preview 配合新版电脑端按桌面顺序同步追问、工作进度和回复。在同一 App 配对 Windows 和 Mac，点聊天右上角的「⋯ → 切换电脑」即可切换。请用同签名 APK 覆盖升级原来的 Codex LAN，首次打开会自动迁移已有配对和 EasyTier 设置。请勿先卸载或清除数据。已发布的 0.5.0 尚不包含多电脑切换和 [Mac 电脑端](docs/macOS电脑端使用指南.md)。
->
-> [新版桌面兼容模式](docs/新版桌面会话兼容.md)定时刷新会话，按桌面能力开放发送、插话和下一轮模型选择。可查看电脑队列，并在手机上回答带有选项或输入框的异步提问。停止、审批、移除队列消息和部分专用选择器需在电脑处理。下文涉及这些操作的说明适用于支持相应功能的桌面版本。
+手机安装 APK，电脑按系统选择一个 ZIP。要连接多台电脑，请在每台电脑上安装对应的电脑端。
 
-[下载安装包](https://github.com/fabulouszcc/codex-lan-remote/releases) · [电脑端使用指南](docs/电脑端插件使用指南.md)
+| 平台 | 安装包 | 使用说明 |
+| --- | --- | --- |
+| Android 9+ · ARM64 | [下载 APK](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.6.0/codex-lan-0.6.0.apk) | 直接覆盖安装同签名旧版，保留配对和组网设置 |
+| Windows x64 | [下载 Windows ZIP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.6.0/codex-lan-desktop-0.6.0.zip) | [Windows 安装指南](docs/电脑端插件使用指南.md) |
+| macOS · 已测试 Apple Silicon | [下载 Mac ZIP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.6.0/codex-lan-desktop-0.6.0-macos.zip) | [Mac 启动与配对](docs/macOS电脑端使用指南.md) |
+
+[更新说明与 SHA-256 校验值](https://github.com/fabulouszcc/codex-lan-remote/releases/tag/v0.6.0) · [让 Codex 帮你配置 EasyTier](#et-setup) · [历史版本](https://github.com/fabulouszcc/codex-lan-remote/releases)
+
+**从 0.5.x 升级**　请同时更新手机和电脑端。手机不要先卸载或清除数据。首次打开会自动迁移原有配对和 EasyTier 设置，点聊天右上角「⋯ → 切换电脑」即可切换。
+
+**新版 Codex 兼容性**　[新版桌面兼容模式](docs/新版桌面会话兼容.md)定时刷新当前会话，按桌面能力开放发送、插话、下一轮模型选择和异步答题。可以查看电脑队列。停止、审批、移除队列消息和部分专用选择器仍需在电脑上操作。若只能读取历史，请先检查桌面连接是否就绪。
 
 ## 解决什么问题
 
@@ -22,8 +30,6 @@
 **已有 EasyTier**　点「使用本机 ET 配置」即可选择已运行的网络。手机已入网时点「仅配对」。需要导入组网配置时点「入网并配对」，核对网络后确认生成。入网二维码和复制内容含网络密钥，请仅在自己的手机上使用。
 
 ## 功能介绍
-
-以下包含主分支的最新功能，下载安装时请以对应 Release 的版本说明为准。
 
 | 功能 | 使用体验 |
 | --- | --- |
@@ -54,7 +60,7 @@
 
 | 设备 | 要求 |
 | --- | --- |
-| 电脑 | Windows x64 或 macOS（源码预览，已测试 Apple Silicon），已安装含 Codex 的桌面应用 |
+| 电脑 | Windows x64 或 macOS（已测试 Apple Silicon），已安装含 Codex 的桌面应用。Mac 需本机可用的 Node.js 24 |
 | 手机 | Android 9 或更新版本，ARM64 |
 | 网络 | 同一局域网，或通过 EasyTier 等方式互通 |
 
@@ -64,7 +70,9 @@
 
 ### 1. 安装电脑插件
 
-Mac 用户请按 [Mac 使用指南](docs/macOS电脑端使用指南.md) 启动。以下安装脚本仅适用于 Windows。
+**macOS**　完整解压 Mac ZIP，建议从 Codex 中直接运行「打开手机连接设置.command」并保持前台进程。也可在 Finder 双击启动。若只能查看历史，请参阅 [Mac 使用指南](docs/macOS电脑端使用指南.md)。
+
+**Windows**　可让 Codex 代装或手动安装。以下脚本只适用于 Windows。
 
 **交给 Codex 安装**：在 Windows 电脑上的 Codex 中新建聊天，复制发送下面这段话：
 
@@ -80,7 +88,7 @@ https://github.com/fabulouszcc/codex-lan-remote
 
 **手动安装**：
 
-从 [Releases](https://github.com/fabulouszcc/codex-lan-remote/releases) 下载 Windows 插件 ZIP，完整解压，在解压目录执行：
+完整解压上表中的 Windows ZIP，在解压目录执行以下命令。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-desktop-plugin.ps1
@@ -92,6 +100,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-desktop-plugin.ps1
 
 - 在 Codex 中启用「手机连接」插件，选择「打开手机连接设置」，在右侧面板管理连接。
 - 打开桌面或开始菜单中的「手机连接设置」。
+
+<a name="et-setup"></a>
+
+### 让 Codex 帮你配置 EasyTier
+
+同一 Wi-Fi 下可以直接用局域网。需要在外面连接家里的电脑时，把下面整段发给**电脑上的 Codex**。新建网络默认使用 [EasyTier 官方公共节点](https://doc.easytier.cn/guide/network/fast-networking.html)。已有网络可直接复用，无需再次填写密码。
+
+```text
+帮我配置 Codex LAN Remote，让手机能通过 EasyTier 远程连接这台电脑。
+
+先检查电脑系统和「手机连接」插件，保留已有配对、证书和网络配置。
+缺少插件时，按系统从下面的最新正式版下载安装，按随包指南启动。
+https://github.com/fabulouszcc/codex-lan-remote/releases/latest
+
+已有 EasyTier 时，优先选「已有 EasyTier → 使用本机 ET 配置」。
+只有一个网络就直接复用。多个网络时只问我选哪一个，保留原节点和服务。
+手机已入网用「仅配对」，未入网用「入网并配对」。不确定时再问我。
+
+需要新建网络时，请一次问我「你想设置什么组网名称和密码？」
+打开本机设置页，让我只填这两项。密码在本机密码框输入，不发进聊天。
+Windows 用「内置 EasyTier」。Mac 用本机 EasyTier 客户端建网后选「已有 EasyTier」。
+默认节点用 tcp://public.easytier.cn:11010，自动避开冲突网段并选好电脑虚拟地址。
+使用可用的默认端口，手机通过 DHCP 获取地址，不用我手填 IP、节点或端口。
+
+其余设置请直接完成。需要系统授权时再提示我确认。
+核对虚拟地址、插件监听和桌面连接状态，在电脑本机显示配对二维码。
+不要把密码、配对码或二维码发到聊天里。告诉我手机从哪里扫码，扫码后核对是否在线。
+```
+
+手机首次连接点「扫码添加电脑」，已有配对点聊天右上角「⋯ → 扫码添加电脑」。如果只需补充组网配置，直接在「设置 → EasyTier 组网」扫码导入。出现系统 VPN 提示时，确认是 Codex LAN 发起的连接。
+
+若手机显示「VPN 授权已撤销」，确认没有其他 VPN 在使用后，打开「设置 → EasyTier 组网 → 连接 EasyTier」。已有配对和组网配置可以继续使用。
 
 ### 2. 在电脑首页配对
 
@@ -107,7 +147,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-desktop-plugin.ps1
 
 ### 3. 在同一个 App 添加和切换电脑
 
-1. 安装 Android 0.5.2-preview。升级时用同签名 APK 覆盖原包 `dev.codexlan.remote`，原有电脑会自动出现在列表中。
+1. 安装 Android 0.6.0。升级时用同签名 APK 覆盖原包 `dev.codexlan.remote`，原有电脑会自动出现在列表中。
 2. 第一次连接直接点「扫码添加电脑」。已有配对时，点 **聊天右上角 ⋯ → 扫码添加电脑**，扫描新电脑的二维码并确认。原有的 **会话列表 → 底部电脑名称 → 添加电脑** 入口仍可使用。也可从图片识别或粘贴完整配对信息。
 3. 如果二维码含 EasyTier 入网参数，请核对网络、确认导入并按系统提示允许 VPN。如果已配对同一台电脑，只需导入组网配置，可直接在手机打开 **设置 → EasyTier 组网 → 扫码导入组网配置**，扫描电脑上的「入网并配对」码。
 4. 在 **设置 → EasyTier 组网** 中，已有配置可直接连接，手动参数默认收起。运行中可展开查看参数，断开后才能修改。右上角「？」提供组网帮助。
@@ -141,7 +181,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-desktop-plugin.ps1
 
 安装包以 Releases 标注的版本为准；需要源码中的最新功能时，可自行构建。
 
-### Mac 电脑端（源码预览）
+### Mac 电脑端
 
 在 macOS 上用 Node.js 24 执行 `npm ci` 和 `npm run build:desktop:macos`。构建脚本输出解压目录和 ZIP。建议从 Codex 直接运行「打开手机连接设置.command」，保留前台进程。部分桌面版本下独立后台仅能读取历史。
 
@@ -176,4 +216,4 @@ npm test
 
 这是非官方项目，使用 Codex 桌面内部接口，桌面升级可能影响兼容性。中断聊天不保证终止已经启动的底层命令。
 
-第三方组件保留各自许可证，来源和许可随安装包提供。
+Android APK 沿用项目开发签名。第三方组件保留各自许可证，来源和许可随安装包提供。Android 内置 EasyTier 使用固定的预编译库，原生库的完整可复现构建仍待补齐，详见[来源与校验记录](docs/Moonlight内置EasyTier参考.md)。
