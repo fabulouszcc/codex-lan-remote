@@ -13,8 +13,10 @@ test('external ET QR leaves existing phone network setup in place without export
   assert.equal(info.networkMode,'existing');assert.equal(info.easytier,undefined);
 });
 test('ET adapters under existing networks preserve the phone overlay without exporting its secret', async () => {
-  const info=await pairingInfo(base,{...config,mode:'existing'},{mode:'existing'},()=>{throw Error('must not decrypt');},[{name:'et_5_fixture',address:config.host}]);
-  assert.equal(info.networkMode,'existing');assert.equal(info.easytier,undefined);
+  for (const name of ['et_5_fixture','utun6']) {
+    const info=await pairingInfo(base,{...config,mode:'existing'},{mode:'existing'},()=>{throw Error('must not decrypt');},[{name,address:config.host}]);
+    assert.equal(info.networkMode,'existing');assert.equal(info.easytier,undefined);
+  }
 });
 test('ET QR exports only the selected network and a distinct mobile address', async () => {
   let calls = 0;

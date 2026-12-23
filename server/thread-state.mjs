@@ -75,7 +75,7 @@ export function getTurns(state) {
   return result;
 }
 
-import { turnTimeline, turnInput } from './turn-timeline.mjs';
+import { turnMessages } from './turn-timeline.mjs';
 import { taskFailure } from './task-failure.mjs';
 export function activeTurn(state) {
   // Older turns can retain stale inProgress flags after desktop recovery.
@@ -83,25 +83,75 @@ export function activeTurn(state) {
   const latest=getTurns(state).at(-1);
   return latest?.status==='inProgress'?latest:null;
 }
-export function summarizeThread(state) {
+
+// Only reasoning.summary is public. Prefer the most recent standalone
+// heading in a summary part. Never return the paragraph under a heading.
+function summaryTitle(text) {
+  let title = '', plain = '', fence;
+  for (const raw of text.replace(/<!--[\s\S]*?(?:-->|$)/g, '').split(/[\n\r\u2028\u2029]/)) {
+    const line = raw.trim();
+    const marker = line.match(/^(`{3,}|~{3,})/u)?.[1];
+    if (marker && !fence) { fence = marker; continue; }
+    if (fence) {
+      if (marker?.startsWith(fence)) fence = undefined;
+      continue;
+    }
+    if (!line || line.startsWith('<') || line === '**') continue;
+    const heading = line.match(/^#{1,6}\s+(.+?)(?:\s+#+)?$/u)?.[1]
+      ?? line.match(/^\*\*([^*]+)\*\*/u)?.[1];
+    if (heading) title = heading;
+    else if (!line.startsWith('**')) plain = line;
+  }
+  return (title || plain).trim().replace(/\s+/gu,' ').slice(0,160).replace(/[\uD800-\uDBFF]$/u,'');
+}
+
+function latestSummary(items) {
+  for (let i = items.length - 1; i >= 0 && items[i]?.type === 'reasoning'; i--) {
+    const { summary } = items[i];
+    const parts = Array.isArray(summary) ? summary : [summary];
+    for (let j = parts.length - 1; j >= 0; j--) {
+      const part = parts[j];
+      const text = typeof part === 'string' ? part :
+        (!part?.type || ['text','summaryText','summary_text'].includes(part.type)) && part?.text;
+      if (typeof text !== 'string') continue;
+      const title = summaryTitle(text);
+      if (title) return title;
+    }
+  }
+  return '';
+}
+
+function turnStart(turn) {
+  return [turn.turnStartedAtMs, turn.firstTurnWorkItemStartedAtMs, turn.startedAtMs]
+    .find(value => Number.isFinite(value) && value >= 0);
+}
+
+function liveActivity(state, turn, waiting) {
+  const items = turn.items || [], last = items.at(-1);
+  const effort = turn.requestedReasoningEffort ?? turn.params?.collaborationMode?.settings?.reasoning_effort
+    ?? turn.params?.effort ?? turn.effort ?? state.latestReasoningEffort
+    ?? state.latestThreadSettings?.effort ?? state.latestCollaborationMode?.settings?.reasoning_effort;
+  const persistent = effort === 'persistent';
+  const timing = last?.type === 'sleep' ? turn.itemTimingsById?.[last.id] : undefined;
+  const sleeping = persistent && last?.type === 'sleep' && (last.completedAtMs ?? timing?.completedAtMs) == null;
+  const startedAtMs = sleeping ? last.startedAtMs ?? timing?.startedAtMs : turnStart(turn);
+  const label = waiting ? '等待处理审批或输入…'
+    : last?.type === 'commandExecution' && last.status === 'inProgress' ? '正在执行工具…' : '正在思考…';
+  return { label, summary: waiting ? '' : latestSummary(items), persistent,
+    ...(Number.isFinite(startedAtMs) && startedAtMs >= 0 ? { startedAtMs } : {}) };
+}
+
+export function summarizeThread(state, {waiting = !!state?.requests?.length} = {}) {
   const turns = getTurns(state);
   const active=activeTurn(state);
-  let activity;
-  if(active){
-    const items=active.items||[],last=items.at(-1),reasoning=items.findLast(item=>item.type==='reasoning');
-    const visible=reasoning?.summary;
-    const summary=(typeof visible==='string'?visible:Array.isArray(visible)?visible.map(part=>typeof part==='string'?part:typeof part?.text==='string'?part.text:'').join('\n'):'').slice(0,2400);
-    activity={label:state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
-  }
   return {
-    activity,
+    activity: active ? liveActivity(state, active, waiting) : undefined,
     id: state?.id, cwd: state?.cwd, runtimeStatus: state?.threadRuntimeStatus?.type,
     turnCount: turns.length,
     turns: turns.map(turn => ({
-      id: turn.turnId, status: turn.status, startedAtMs: turn.turnStartedAtMs, durationMs: turn.durationMs,failureReason:taskFailure(turn),
-      input: turnInput(turn),
-      agentMessages: (turn.items || []).filter(item => item.type === 'agentMessage').map(item => item.text),
-      timeline: turnTimeline(turn.items),
+      id: turn.turnId, status: turn.status, startedAtMs: turnStart(turn),
+      completedAtMs: turn.completedAtMs ?? undefined, durationMs: turn.durationMs ?? undefined, failureReason:taskFailure(turn),
+      ...turnMessages(turn, state.id),
       itemTypes: (turn.items || []).map(item => item.type),
       toolResults: (turn.items || []).filter(item => ['commandExecution', 'fileChange'].includes(item.type)).map(item => ({
         id: item.id, type: item.type, status: item.status, exitCode: item.exitCode,

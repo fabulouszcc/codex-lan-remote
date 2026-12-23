@@ -41,7 +41,7 @@ final class SpeechInput {
             finally{
                 if(audio!=null){try{audio.stop();}catch(Exception ignored){}audio.release();if(recorder==audio)recorder=null;}
                 if(recognizer!=null)recognizer.close();
-                if(epoch==generation&&!destroyed){String text=finalText;boolean error=failed;post(epoch,()->{running=false;if(!text.isEmpty())listener.text(text);else if(!error)listener.error("没有听清，请长按重试");listener.ended();});}
+                if(epoch==generation&&!destroyed){String text=finalText;boolean error=failed;post(epoch,()->{running=false;if(!text.isEmpty())listener.text(text);else if(!error)listener.error("没有听清，请点麦克风重试");listener.ended();});}
             }
         });
     }

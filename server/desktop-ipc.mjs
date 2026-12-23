@@ -1,9 +1,10 @@
 // Adapter for the private Windows desktop coordination protocol observed in
-// Codex desktop 26.1007.9446.0. This is not a public or stable plugin API.
+// Codex desktop 26.1007.9446.0 and 26.1111.2228.0. This is not a public or stable plugin API.
 // Defaults to read-only; mutations require an explicit per-client thread allowlist.
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { messageInput } from './mobile-skills.mjs';
 
 export const DEFAULT_PIPE = '\\\\.\\pipe\\codex-ipc';
 export const PROTOCOL_VERSIONS = Object.freeze({
@@ -16,6 +17,7 @@ export const PROTOCOL_VERSIONS = Object.freeze({
   'thread-follower-start-turn': 2,
   'thread-follower-load-complete-history': 1,
   'thread-follower-steer-turn': 1,
+  'thread-follower-compact-thread': 1,
   'thread-follower-interrupt-turn': 4,
   'thread-follower-set-queued-follow-ups-state': 1,
   'thread-follower-remove-queued-message': 1,
@@ -113,7 +115,7 @@ export class DesktopIpcClient extends EventEmitter {
     socket.on('error', error => this.#fail(error));
     socket.on('close', () => {
       this.#connected = false;
-      this.#fail(new Error('Desktop IPC disconnected'));
+      this.#fail(Object.assign(new Error('Desktop IPC disconnected'), { code: 'IPC_DISCONNECTED' }));
       this.emit('disconnected');
     });
     socket.on('data', chunk => {
@@ -124,14 +126,15 @@ export class DesktopIpcClient extends EventEmitter {
       const cleanup = () => { clearTimeout(timer); socket.off('connect', onConnect); socket.off('error', onError); socket.off('close', onClose); };
       const onConnect = () => { cleanup(); this.#connected = true; resolveConnect(); };
       const onError = error => { cleanup(); reject(error); };
-      const onClose = () => { cleanup(); reject(new Error('Desktop IPC disconnected during connect')); };
-      const timer = setTimeout(() => { cleanup(); reject(new Error('Desktop IPC connection timeout')); }, this.timeoutMs);
+      const onClose = () => { cleanup(); reject(Object.assign(new Error('Desktop IPC disconnected during connect'), { code: 'IPC_DISCONNECTED' })); };
+      const timer = setTimeout(() => { cleanup(); reject(Object.assign(new Error('Desktop IPC connection timeout'), { code: 'IPC_TIMEOUT' })); }, this.timeoutMs);
       socket.once('connect', onConnect);
       socket.once('error', onError);
       socket.once('close', onClose);
     });
     const response = await this.#request('initialize', { clientType: 'codex-lan-adapter' });
-    if (typeof response.result?.clientId !== 'string') throw new Error('Invalid desktop IPC initialize response');
+    if (typeof response.result?.clientId !== 'string' || !response.result.clientId || response.result.clientId === 'initializing-client')
+      throw Object.assign(new Error('Invalid desktop IPC initialize response'), { code: 'IPC_INITIALIZE_INVALID' });
     this.#clientId = response.result.clientId;
   }
 
@@ -152,12 +155,19 @@ export class DesktopIpcClient extends EventEmitter {
     if (!Object.hasOwn(PROTOCOL_VERSIONS, method)) throw new Error('IPC method is not allowed');
     return new Promise((resolveRequest, reject) => {
       const requestId = randomUUID();
-      const timer = setTimeout(() => { this.#pending.delete(requestId); reject(new Error(`Desktop IPC ${method} timeout`)); }, this.timeoutMs);
+      const timer = setTimeout(() => {
+        this.#pending.delete(requestId);
+        reject(Object.assign(new Error(`Desktop IPC ${method} timeout`), { code: 'IPC_TIMEOUT' }));
+      }, this.timeoutMs);
       this.#pending.set(requestId, { resolve: resolveRequest, reject, timer, method, targetClientId });
       try {
         this.#send({ type: 'request', requestId, sourceClientId: this.#clientId,
           method, version: PROTOCOL_VERSIONS[method], params, targetClientId, timeoutMs: this.timeoutMs });
-      } catch (error) { clearTimeout(timer); this.#pending.delete(requestId); reject(error); }
+      } catch (error) {
+        clearTimeout(timer);
+        this.#pending.delete(requestId);
+        reject(Object.assign(error,{notDelivered:true}));
+      }
     });
   }
 
@@ -180,6 +190,11 @@ export class DesktopIpcClient extends EventEmitter {
       if (message.resultType !== 'success') {
         const error = new Error('Desktop IPC request failed');
         error.reason = typeof message.error === 'string' ? message.error : 'unknown';
+        // Routing failures never reached a writer. A disconnection, timeout
+        // or invalid receipt cannot prove whether the owner accepted a reply.
+        error.notDelivered = ['no-client-found','readonly-client','method-not-found','invalid-params'].includes(error.reason)
+          || (message.resultType === 'error' && request.targetClientId && message.handledByClientId === request.targetClientId
+            && message.method === request.method && !['timeout','disconnected','unknown'].includes(error.reason));
         request.reject(error);
       } else if (message.method !== request.method || (request.targetClientId && message.handledByClientId !== request.targetClientId)) {
         request.reject(new Error('Desktop IPC response does not match target request'));
@@ -196,7 +211,9 @@ export class DesktopIpcClient extends EventEmitter {
     const { conversationId, hostId, change } = message.params || {};
     const owner = this.#subscriptions.get(conversationId);
     if (!owner || hostId !== 'local' || message.sourceClientId !== owner) return;
-    if (message.version !== PROTOCOL_VERSIONS[message.method]) {
+    // Desktop 26.1111 emits v13 with the same snapshot/patch envelope.
+    // Keep v11 support for older desktops; unknown versions remain rejected.
+    if (![PROTOCOL_VERSIONS[message.method], 13].includes(message.version)) {
       this.emit('protocolMismatch', { method: message.method, version: message.version, conversationId });
       return;
     }
@@ -247,21 +264,29 @@ export class DesktopIpcClient extends EventEmitter {
     return response.result;
   }
 
-  startTurn(threadId, text, { ownerId, request = {}, context = {} } = {}) {
-    if (typeof text !== 'string' || !text.trim()) throw new Error('A non-empty test message is required');
+  startTurn(threadId, text, {ownerId,request={},context={},attachments,skill,cwd} = {}) {
+    if (typeof text !== 'string' || (!text.trim() && !attachments?.length && !skill)) throw Error('A message or attachment is required');
+    const message = messageInput(text,{attachments,skill,cwd});
+    const extras = attachments?.length || skill ? {
+      messageThreadId:message.context.messageThreadId, restoreMessage:message.restoreMessage,
+      attachments:message.refs, localTurnMetadata:message.localTurnMetadata,
+    } : {};
     return this.#control(threadId, 'thread-follower-start-turn', {
-      turnStart: { request: { ...request, threadId, clientUserMessageId: randomUUID(), input: [{ type: 'text', text, text_elements: [] }] }, context },
+      turnStart: {request:{...request,threadId,clientUserMessageId:message.id,input:message.input},context:{...context,...extras}},
     }, ownerId);
   }
 
-  steerTurn(threadId, text, { ownerId, cwd } = {}) {
-    if (typeof text !== 'string' || !text.trim()) throw new Error('A non-empty steering message is required');
-    const id = randomUUID();
+  steerTurn(threadId, text, {ownerId,cwd,attachments,skill} = {}) {
+    if (typeof text !== 'string' || (!text.trim() && !attachments?.length && !skill)) throw Error('A message or attachment is required');
+    const message = messageInput(text,{attachments,skill,cwd});
     return this.#control(threadId, 'thread-follower-steer-turn', {
-      input: [{ type: 'text', text, text_elements: [] }], clientUserMessageId: id,
-      restoreMessage: { id, text, cwd, createdAt: Date.now(),
-        context: { prompt: text, addedFiles: [], fileAttachments: [], ideContext: null, imageAttachments: [], commentAttachments: [] } },
+      input:message.input, clientUserMessageId:message.id, restoreMessage:message.restoreMessage,
+      ...(attachments?.length ? {attachments:message.refs} : {}),
     }, ownerId);
+  }
+
+  compactThread(threadId,ownerId) {
+    return this.#control(threadId,'thread-follower-compact-thread',{},ownerId);
   }
 
   interruptTurn(threadId, expectedTurnId, ownerId) {

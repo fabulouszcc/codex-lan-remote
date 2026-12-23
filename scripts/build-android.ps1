@@ -48,9 +48,15 @@ $taskJunitJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2
 $taskHamcrestJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\org.hamcrest\hamcrest-core\1.3') -Recurse -Filter '*.jar' | Select-Object -First 1
 $taskQrJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\com.google.zxing\core\3.5.4') -Recurse -Filter '*.jar' | Select-Object -First 1
 $taskClasspath = @((Join-Path $taskAndroidBuild 'intermediates\javac\debug\compileDebugJavaWithJavac\classes'), (Join-Path $taskAndroidBuild 'intermediates\javac\debugUnitTest\compileDebugUnitTestJavaWithJavac\classes'), $taskJsonJar.FullName, $taskJunitJar.FullName, $taskHamcrestJar.FullName, $taskQrJar.FullName) -join ';'
-& (Join-Path $JavaPath 'bin\java.exe') -cp $taskClasspath org.junit.runner.JUnitCore dev.codexlan.remote.MobileStateTest
+$taskTestRoot = Join-Path $taskAndroidBuild 'intermediates\javac\debugUnitTest\compileDebugUnitTestJavaWithJavac\classes'
+$taskTestClasses = @(Get-ChildItem -LiteralPath $taskTestRoot -Recurse -File -Filter '*Test.class' |
+    Where-Object { $_.Name -notmatch '\$' } |
+    ForEach-Object { $_.FullName.Substring($taskTestRoot.Length + 1).Replace('\', '.') -replace '\.class$', '' } |
+    Sort-Object)
+if (!$taskTestClasses.Count) { throw '未找到 Android 单元测试' }
+& (Join-Path $JavaPath 'bin\java.exe') '-Dfile.encoding=UTF-8' -cp $taskClasspath org.junit.runner.JUnitCore @taskTestClasses
 if ($LASTEXITCODE -ne 0) { throw 'Android 状态逻辑测试失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput 'codex-lan-0.5.0.apk') -Force
-Write-Output (Join-Path $taskOutput 'codex-lan-0.5.0.apk')
+Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput 'codex-lan-0.5.2-preview.apk') -Force
+Write-Output (Join-Path $taskOutput 'codex-lan-0.5.2-preview.apk')

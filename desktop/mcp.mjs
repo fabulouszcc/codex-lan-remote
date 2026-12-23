@@ -1,7 +1,8 @@
 import { createInterface } from 'node:readline';
 import { ensureManager, adminCall, restoreAutoStart } from './client.mjs';
+import { desktopVersion } from './version.mjs';
 const tools = [
-  { name: 'open_phone_settings', description: '打开手机连接插件设置入口。返回本机设置页面链接，可在 Codex 浏览器面板显示；含已有网络、内置 EasyTier、配对和设备授权管理。', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'open_phone_settings', description: '打开手机连接插件设置入口。返回本机设置页面链接，可在 Codex 浏览器面板管理已有网络、配对和设备授权。Windows 还支持内置 EasyTier。', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'phone_connection_status', description: '查看手机远控服务、桌面聊天就绪状态及本插件管理的 EasyTier 状态。不返回组网密钥或配对码。', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'start_phone_connection', description: '应用已保存配置并启动手机远控服务。内置模式只启动本插件拥有的 EasyTier，不管理已有系统组网。', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: false, idempotentHint: true } },
   { name: 'stop_phone_connection', description: '停止本插件手机连接服务及其拥有的 EasyTier。手机会断开；已有系统组网不受影响。仅在用户要求停止时调用。', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: false, destructiveHint: true } },
@@ -16,7 +17,7 @@ for await (const line of lines) {
     if (message.id === undefined) continue;
     let result;
     if (message.method === 'initialize') {
-      result = { protocolVersion: message.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-lan-desktop', version: '0.4.16-preview' } };
+      result = { protocolVersion: message.params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-lan-desktop', version: desktopVersion } };
       if (!initialized) {
         initialized = true;
         // Keep the MCP handshake responsive while the saved network comes up.
@@ -35,7 +36,7 @@ for await (const line of lines) {
         else if (name === 'stop_phone_connection') value = await adminCall(endpoint, '/api/stop', {});
         else value = await adminCall(endpoint, '/api/status');
         // Model tools need a status summary, not machine paths or saved config.
-        if (name !== 'open_phone_settings') value = { version: value.version, gateway: value.gateway, easytier: value.easytier };
+        if (name !== 'open_phone_settings') value = { version: value.version, platform: value.platform, capabilities: value.capabilities, gateway: value.gateway, easytier: value.easytier };
         result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
       } catch (error) { result = { isError: true, content: [{ type: 'text', text: error.message }] }; }
     } else { send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }); continue; }

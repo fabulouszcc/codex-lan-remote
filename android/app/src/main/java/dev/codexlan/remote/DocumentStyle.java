@@ -1,28 +1,65 @@
 package dev.codexlan.remote;
 
 import android.graphics.Typeface;
-import android.text.*;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextPaint;
 import android.text.style.*;
-import java.util.regex.*;
+import android.view.View;
 
-/** Native Markdown typography; remote HTML/resources are never executed. */
+/** Render parsed text as selectable spans. No automatic URL/HTML detection. */
 final class DocumentStyle {
-    static CharSequence render(String value,int accent,int muted){
-        SpannableStringBuilder out=new SpannableStringBuilder();boolean code=false;
-        for(String line:value.split("\n",-1)){
-            if(line.trim().startsWith("```")){code=!code;continue;}
-            int level=0;Matcher heading=Pattern.compile("^(#{1,6})\\s+(.+)$").matcher(line);
-            if(!code&&heading.matches()){level=heading.group(1).length();line=heading.group(2);}
-            if(!code)line=line.replaceFirst("^\\s*[-*+]\\s+","• ");
-            int start=out.length();out.append(line).append('\n');
-            if(code)out.setSpan(new TypefaceSpan("monospace"),start,out.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            else if(level>0){out.setSpan(new StyleSpan(Typeface.BOLD),start,out.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);out.setSpan(new RelativeSizeSpan(level==1?1.55f:level==2?1.3f:1.12f),start,out.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);}
+    interface Links {
+        Runnable action(String location);
+    }
+
+    static CharSequence render(String value, int accent, int muted) {
+        return render(value,accent,0x15888888,null);
+    }
+
+    static CharSequence render(String value, int accent, int codeColor, Links links) {
+        return renderRuns(MarkdownInline.parse(value),accent,codeColor,links);
+    }
+
+    static CharSequence renderRuns(java.util.List<MarkdownInline.Run> runs,int accent,int codeColor,Links links) {
+        SpannableStringBuilder out=new SpannableStringBuilder();
+        boolean lastIssue=false;
+        for (MarkdownInline.Run run:runs) {
+            if (run.text.isEmpty()) continue;
+            boolean issue=MarkdownInline.issue(run);
+            if(lastIssue&&!Character.isWhitespace(run.text.charAt(0))&&(issue||Character.isLetterOrDigit(run.text.charAt(0))))out.append(issue?"  ":" ");
+            lastIssue=issue;
+            int start=out.length();
+            out.append(run.text);
+            if(issue){
+                span(out,start,new BackgroundColorSpan((accent&0x00ffffff)|0x19000000));
+                span(out,start,new StyleSpan(Typeface.BOLD));
+            }
+            if (run.has(MarkdownInline.BOLD)) span(out,start,new StyleSpan(Typeface.BOLD));
+            if (run.has(MarkdownInline.ITALIC)) span(out,start,new StyleSpan(Typeface.ITALIC));
+            if (run.has(MarkdownInline.STRIKE)) span(out,start,new StrikethroughSpan());
+            if (run.has(MarkdownInline.CODE)) {
+                span(out,start,new TypefaceSpan("monospace"));
+                span(out,start,new RelativeSizeSpan(.90f));
+                span(out,start,new BackgroundColorSpan(codeColor));
+            }
+            if (run.link!=null) {
+                Runnable action=links==null?null:links.action(run.link);
+                if (action!=null) {
+                    span(out,start,new ClickableSpan() {
+                        @Override public void onClick(View view) { action.run(); }
+                        @Override public void updateDrawState(TextPaint paint) {
+                            paint.setColor(accent);
+                            paint.setUnderlineText(!issue);
+                        }
+                    });
+                } else if (links==null) span(out,start,new ForegroundColorSpan(accent));
+            }
         }
-        if(out.length()>0&&out.charAt(out.length()-1)=='\n')out.delete(out.length()-1,out.length());
-        Matcher inline=MarkdownContent.INLINE.matcher(out.toString());
-        java.util.List<int[]> ranges=new java.util.ArrayList<>();java.util.List<String> labels=new java.util.ArrayList<>();
-        while(inline.find()){int kind=inline.group(2)!=null?2:inline.group(3)!=null||inline.group(4)!=null?1:3;ranges.add(new int[]{inline.start(),inline.end(),kind});labels.add(kind==2?inline.group(2):kind==1?(inline.group(3)!=null?inline.group(3):inline.group(4)):inline.group(5));}
-        for(int i=ranges.size()-1;i>=0;i--){int[] r=ranges.get(i);String label=labels.get(i);out.replace(r[0],r[1],label);out.setSpan(r[2]==1?new StyleSpan(Typeface.BOLD):r[2]==2?new TypefaceSpan("monospace"):new ForegroundColorSpan(accent),r[0],r[0]+label.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);}
         return out;
+    }
+
+    private static void span(SpannableStringBuilder value,int start,Object span) {
+        value.setSpan(span,start,value.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 }

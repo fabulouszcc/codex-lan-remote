@@ -16,7 +16,9 @@ $taskConfiguration = Join-Path $DataDirectory 'config.local.json'
 if (-not (Test-Path -LiteralPath $taskConfiguration)) {
     if ($LegacyRoot) {
         $taskOldConfig = Get-Content -LiteralPath (Join-Path $LegacyRoot '.local\gateway.local.json') -Raw | ConvertFrom-Json
-        $taskConfig = [ordered]@{ mode='existing'; host=$taskOldConfig.host; port=$taskOldConfig.port; name=$taskOldConfig.name; codexBinary=$CodexPath; threads=$taskOldConfig.threads; allowSelectedChats=$taskOldConfig.allowSelectedChats; autoStart=$true; easytier=@{name='';cidr='';peers=@();listenPort=11011;rpcPort=15899;devName='codex-lan-et'} }
+        $taskThreads = @($taskOldConfig.threads | Where-Object { $null -ne $_ })
+        $taskAllChats = if ($null -eq $taskOldConfig.allowSelectedChats) { $taskThreads.Count -eq 0 } else { $taskOldConfig.allowSelectedChats }
+        $taskConfig = [ordered]@{ mode='existing'; host=$taskOldConfig.host; port=$taskOldConfig.port; name=$taskOldConfig.name; codexBinary=$CodexPath; threads=$taskThreads; allowSelectedChats=$taskAllChats; autoStart=$true; easytier=@{name='';cidr='';peers=@();listenPort=11011;rpcPort=15899;devName='codex-lan-et'} }
         $taskSecrets = Join-Path $DataDirectory 'secrets'; New-Item -ItemType Directory -Force -Path $taskSecrets | Out-Null
         foreach ($taskName in @('gateway-identity.local.json','gateway.p12','gateway.crt','devices.local.json')) {
             $taskTarget = Join-Path $taskSecrets $taskName
@@ -24,7 +26,7 @@ if (-not (Test-Path -LiteralPath $taskConfiguration)) {
             Copy-Item -LiteralPath (Join-Path $LegacyRoot ('.local\secrets\' + $taskName)) -Destination $taskTarget
         }
     } else {
-        $taskConfig = [ordered]@{ mode='existing'; host=''; port=9443; name='Codex 电脑'; codexBinary=$CodexPath; threads=@(); allowSelectedChats=$false; autoStart=$false; easytier=@{name='';cidr='';peers=@();listenPort=11011;rpcPort=15899;devName='codex-lan-et'} }
+        $taskConfig = [ordered]@{ mode='existing'; host=''; port=9443; name='Codex 电脑'; codexBinary=$CodexPath; threads=@(); allowSelectedChats=$true; autoStart=$false; easytier=@{name='';cidr='';peers=@();listenPort=11011;rpcPort=15899;devName='codex-lan-et'} }
     }
     $taskConfig | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $taskConfiguration -Encoding utf8
 }

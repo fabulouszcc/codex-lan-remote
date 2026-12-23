@@ -13,10 +13,10 @@ final class UiPalette {
         SharedPreferences p=context.getSharedPreferences("display",Context.MODE_PRIVATE);
         dark=SolarTheme.dark(p.getString("mode","dark"),p.getBoolean("solar",false),p.contains("latitude"),
             Double.longBitsToDouble(p.getLong("latitude",0)),Double.longBitsToDouble(p.getLong("longitude",0)),System.currentTimeMillis());
-        background=dark?Color.rgb(18,18,18):Color.rgb(250,250,250);
-        foreground=dark?Color.rgb(242,242,242):Color.rgb(29,31,33);
-        muted=dark?Color.rgb(157,157,157):Color.rgb(97,101,107);
-        accent=dark?Color.rgb(220,233,225):Color.rgb(36,88,64);
+        background=dark?0xff181818:0xffffffff;
+        foreground=dark?0xfff3f3f3:0xff202020;
+        muted=dark?0xffaaa9ad:0xff66666b;
+        accent=dark?0xff96bcff:0xff185abb;
     }
     static int color(Context context,int original) {
         if(of(context).dark)return original;

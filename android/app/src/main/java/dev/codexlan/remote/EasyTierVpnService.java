@@ -25,6 +25,35 @@ public final class EasyTierVpnService extends VpnService {
     private volatile boolean stopping;
     private volatile boolean cleanupComplete;
     private EasyTierProfile profile;
+    private volatile JSONObject activeSettings;
+    private volatile String owner = "";
+
+    static void start(android.content.Context context,String key) {
+        context.startForegroundService(new Intent(context,EasyTierVpnService.class).putExtra("computer",key));
+    }
+    static void startPairing(android.content.Context context,String fingerprint) {
+        context.startForegroundService(new Intent(context,EasyTierVpnService.class)
+            .putExtra("computer",fingerprint).setAction("pair"));
+    }
+    static boolean belongsTo(String key) {
+        EasyTierVpnService service=instance;
+        return running && service!=null && service.owner.equals(key);
+    }
+    static void bindDraft(String fingerprint) {
+        EasyTierVpnService service=instance;
+        if (service!=null && service.owner.isEmpty()) service.owner=fingerprint;
+    }
+    static boolean matches(JSONObject settings) {
+        EasyTierVpnService service=instance;
+        JSONObject active=service==null?null:service.activeSettings;
+        if (!running || settings==null || active==null) return false;
+        for(String key:new String[]{"name","secret","cidr","networkCidr","peers"})
+            if (!settings.optString(key).equals(active.optString(key))) return false;
+        return settings.optBoolean("dhcp")==active.optBoolean("dhcp");
+    }
+    static String statusFor(String key) {
+        return running && !belongsTo(key) ? "其他电脑的 EasyTier 正在运行" : state;
+    }
     private long startedAt;
     private String notifiedState = "";
     private String tunCidr = "";
@@ -39,6 +68,8 @@ public final class EasyTierVpnService extends VpnService {
             worker=Executors.newSingleThreadScheduledExecutor();stopping=false;cleanupComplete=false;
         }
         if (running) return START_NOT_STICKY;
+        owner = intent.getStringExtra("computer");
+        if (owner==null) { stopSelf(); return START_NOT_STICKY; }
         running = true; state = "正在启动 EasyTier…";
         NotificationManager notifications = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel("easytier", "EasyTier 运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);
@@ -48,7 +79,13 @@ public final class EasyTierVpnService extends VpnService {
         else startForeground(7, notification());
         worker.execute(() -> {
             try {
-                JSONObject saved = new SecureSession(this, "easytier").load();
+                JSONObject saved;
+                if ("pair".equals(intent.getAction())) {
+                    JSONObject request = PairingCoordinator.pending(this).getJSONObject("request");
+                    if (!owner.equals(request.getString("fingerprint"))) throw new Exception();
+                    saved = request.getJSONObject("easytier");
+                } else saved = new ComputerStore(this).et(owner);
+                activeSettings = saved;
                 if (saved == null) throw new Exception();
                 boolean dhcp = saved.optBoolean("dhcp");
                 profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), saved.getString("peers"),dhcp);
@@ -118,7 +155,7 @@ public final class EasyTierVpnService extends VpnService {
         worker.execute(()->{
             try{if(nativeStarted)EasyTierJNI.INSTANCE.retainNetworkInstance(null);}catch(Throwable ignored){}
             try{if(tun!=null)tun.close();}catch(Exception ignored){}
-            tun=null;tunCidr="";nativeStarted=false;state=finalState;
+            tun=null;tunCidr="";nativeStarted=false;activeSettings=null;state=finalState;
             new android.os.Handler(getMainLooper()).post(()->{stopForeground(STOP_FOREGROUND_REMOVE);cleanupComplete=true;stopSelf();});
         });
         worker.shutdown();

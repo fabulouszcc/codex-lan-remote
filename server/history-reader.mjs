@@ -1,11 +1,24 @@
 // Separate read-only app-server for persisted metadata/history. Never resumes a thread.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { turnTimeline, turnInput } from './turn-timeline.mjs';
+import { turnMessages } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
 import { taskFailure } from './task-failure.mjs';
+// Server and sidebar can expose the same pending submission. Prompt text is
+// not an identity: people can deliberately queue the same message twice.
+export function mergeQueuedMessages(server, local) {
+  const rows = [], seen = new Set();
+  for (const row of [...server,...local]) {
+    if (typeof row?.id !== 'string' || !row.id || seen.has(row.id) ||
+        (row.clientUserMessageId && seen.has(row.clientUserMessageId))) continue;
+    seen.add(row.id);
+    if (row.clientUserMessageId) seen.add(row.clientUserMessageId);
+    rows.push(row);
+  }
+  return rows;
+}
 export class HistoryReader {
   constructor(binary, {sidebarReader = desktopSidebar} = {}) { this.binary = binary; this.sidebarReader=sidebarReader;this.pending = new Map(); this.sequence = 0; }
   async connect() {
@@ -18,6 +31,7 @@ export class HistoryReader {
     const binary = await resolveDesktopBinary(this.binary);
     const child = spawn(binary, ['app-server', '--listen', 'stdio://'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
+    this.serverQueueSupported = undefined;
     child.stderr.on('data', () => {}); child.stdin.on('error', () => {});
     const failed = () => {
       if (this.child !== child) return;
@@ -35,14 +49,14 @@ export class HistoryReader {
       }
       const entry = this.pending.get(value.id); if (!entry) return;
       this.pending.delete(value.id); clearTimeout(entry.timer);
-      if (value.error) entry.reject(Error('历史接口读取失败')); else entry.resolve(value.result);
+      if (value.error) entry.reject(Object.assign(Error('历史接口读取失败'), {code:value.error.code})); else entry.resolve(value.result);
     });
     await this.request('initialize', { clientInfo: { name: 'codex_lan_history', version: '0.2.0' }, capabilities: { experimentalApi: true } });
     child.stdin.write('{"method":"initialized"}\n');
     this.initialized = true;
   }
   request(method, params) {
-    if (!['initialize', 'thread/list', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)) throw Error('历史客户端禁止该操作');
+    if (!['initialize', 'project/list', 'thread/list', 'thread/turns/list', 'thread/queue/list', 'skills/list', 'model/list', 'account/rateLimits/read'].includes(method)) throw Error('历史客户端禁止该操作');
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
       const timer = setTimeout(() => { this.pending.delete(id); reject(Error('历史读取超时')); }, 15000);
@@ -54,19 +68,79 @@ export class HistoryReader {
   }
   async list() {
     await this.connect();
-    const threads = [], seen = new Set(); let cursor;
-    do {
-      const value = await this.request('thread/list', { limit: 100, sourceKinds: [], sortKey: 'updated_at', ...(cursor ? {cursor} : {}) });
-      threads.push(...(value.data || []).filter(row => !row.ephemeral));
-      cursor=value.nextCursor;if(cursor && seen.has(cursor))throw Error('会话目录分页游标重复');if(cursor)seen.add(cursor);
-    } while(cursor);
+    const pages = async (method, params) => {
+      const rows = new Map(), seen = new Set();
+      let cursor;
+      do {
+        const page = await this.request(method, {limit: 100, ...params, ...(cursor ? {cursor} : {})});
+        for (const row of page.data || []) {
+          // Different providers and adjacent pages can repeat a thread. Pages
+          // arrive newest-first; do not overwrite a fresh entry with an old one.
+          if (!row.ephemeral && row.id && !rows.has(row.id)) rows.set(row.id, row);
+        }
+        cursor = page.nextCursor;
+        if (cursor && seen.has(cursor)) throw Error('会话目录分页游标重复');
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      return [...rows.values()];
+    };
+    // Omitted modelProviders narrows the result to the current provider.
+    // The desktop sidebar also includes conversations from earlier providers.
+    const filter = {modelProviders: [], sourceKinds: []};
+    const threads = await pages('thread/list', {...filter, sortKey: 'updated_at'});
     this.threadDirectories=new Map(threads.filter(row=>typeof row.cwd==='string'&&row.cwd).map(row=>[row.id,row.cwd]));
-    const sidebar=await this.sidebarReader();
-    try{const pinned=[];let cursor;const seen=new Set();do{const page=await this.request('thread/list',{limit:100,sectionId:PINNED_SECTION_ID,sortKey:'section_position',...(cursor?{cursor}:{})});pinned.push(...(page.data||[]).map(row=>row.id));cursor=page.nextCursor;if(cursor&&seen.has(cursor))throw Error('置顶分页游标重复');if(cursor)seen.add(cursor);}while(cursor);sidebar._desktopPinnedIds=pinned;}catch{ /* Older desktop versions retain legacy pin order. */ }
-    return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
+    const sidebar = {...await this.sidebarReader()};
+    let projects;
+    try { projects = await pages('project/list', {sortKey: 'position'}); }
+    catch { /* Earlier app-server builds keep the project list in global state. */ }
+    try {
+      const pins = await pages('thread/list', {...filter, sectionId: PINNED_SECTION_ID, sortKey: 'section_position'});
+      sidebar._desktopPinnedIds = pins.map(row => row.id);
+    } catch { /* Older desktop versions retain legacy pin order. */ }
+    return groupThreads(threads, sidebar, projects);
   }
-  async queuedMessages(threadId){
-    const sidebar=await this.sidebarReader();const rows=sidebar['queued-follow-ups']?.[threadId];return Array.isArray(rows)?rows:[];
+  async localQueuedMessages(threadId) {
+    // Share a single sidebar read across the open threads in each poll.
+    if (!this.readingSidebar) this.readingSidebar = Promise.resolve().then(() => this.sidebarReader())
+      .finally(() => { this.readingSidebar = undefined; });
+    const rows = (await this.readingSidebar)?.['queued-follow-ups']?.[threadId];
+    return Array.isArray(rows) ? mergeQueuedMessages([], rows.filter(row =>
+      !row?.threadId || row.threadId === threadId)) : [];
+  }
+  async queuedMessages(threadId) {
+    const local = await this.localQueuedMessages(threadId);
+    if (this.serverQueueSupported === false) return local;
+    const rows = [], seen = new Set();
+    try {
+      await this.connect();
+      let cursor;
+      do {
+        const page = await this.request('thread/queue/list', {threadId, limit:100, ...(cursor ? {cursor} : {})});
+        if (!Array.isArray(page?.data) || (page.threadId && page.threadId !== threadId)) throw Error('排队消息格式不匹配');
+        for (const item of page.data) {
+          if (typeof item?.id !== 'string' || (item.threadId && item.threadId !== threadId)) continue;
+          const input = Array.isArray(item.input) ? item.input : [];
+          const prompt = input.filter(v=>v?.type==='text' && typeof v.text==='string').map(v=>v.text).join('\n');
+          rows.push({id:item.id, serverQueue:true, clientUserMessageId:item.clientUserMessageId,
+            prompt: prompt || (input.length ? '含附件或其他内容' : '')});
+        }
+        cursor = page.nextCursor;
+        if (cursor && (seen.has(cursor) || seen.size >= 100)) throw Error('排队消息分页游标无效');
+        if (cursor) seen.add(cursor);
+      } while (cursor && rows.length < 100);
+      this.serverQueueSupported = true;
+    } catch (error) {
+      if (error.code === -32601) this.serverQueueSupported = false;
+      else throw error; // Keep the previous live queue on a transient failure.
+      return local;
+    }
+    return mergeQueuedMessages(rows,local);
+  }
+  async skills(cwd,{forceReload=false}={}) {
+    if (!cwd) return [];
+    await this.connect();
+    const result = await this.request('skills/list', {cwds:[cwd], forceReload});
+    return (result?.data || []).filter(row => row.cwd === cwd).flatMap(row => row.skills || []);
   }
   async models() {
     await this.connect();
@@ -101,11 +175,13 @@ export class HistoryReader {
   async turns(threadId, {limit=50} = {}) {
     await this.connect();
     const value = await this.request('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
+    if ((value.threadId && value.threadId !== threadId) ||
+        value.data?.some(turn => turn.threadId && turn.threadId !== threadId)) throw Error('聊天历史不匹配');
     return (value.data || []).reverse().map(turn => ({
-      id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
-      input: turnInput(turn),
-      agentMessages: (turn.items || []).filter(item => item.type === 'agentMessage').map(item => item.text),
-      timeline: turnTimeline(turn.items),
+      id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,
+      completedAtMs: turn.completedAt == null ? undefined : turn.completedAt * 1000,
+      durationMs: turn.durationMs ?? undefined, failureReason:taskFailure(turn),
+      ...turnMessages(turn, threadId),
       itemTypes: (turn.items || []).map(item => item.type),
       toolResults: (turn.items || []).filter(item => ['commandExecution', 'fileChange'].includes(item.type)).map(item => ({ id: item.id, type: item.type, status: item.status, exitCode: item.exitCode })),
     }));

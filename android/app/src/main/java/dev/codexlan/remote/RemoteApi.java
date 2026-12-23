@@ -73,18 +73,55 @@ final class RemoteApi {
                 connection.setDoOutput(true); connection.setRequestProperty("Content-Type", "application/json"); connection.setFixedLengthStreamingMode(bytes.length);
                 try (java.io.OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             }
-            int status = connection.getResponseCode();
-            InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (input) {
-                byte[] buffer = new byte[8192]; int read;
-                while ((read = input.read(buffer)) != -1) { if (bytes.size() + read > 8 * 1024 * 1024) throw new Exception("返回内容过大"); bytes.write(buffer, 0, read); }
-            }
-            JSONObject result = new JSONObject(bytes.toString("UTF-8"));
-            if (status != 200) throw new ApiException(status,result.optString("error", "请求失败（" + status + "）"));
-            return result;
+            return response(connection);
         } finally { connections.remove(connection); connection.disconnect(); }
+    }
+    private JSONObject response(HttpsURLConnection connection)throws Exception {
+        int status = connection.getResponseCode();
+        InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (input) {
+            byte[] buffer = new byte[8192]; int read;
+            while ((read = input.read(buffer)) != -1) { if (bytes.size() + read > 8 * 1024 * 1024) throw new Exception("返回内容过大"); bytes.write(buffer, 0, read); }
+        }
+        JSONObject result = new JSONObject(bytes.toString("UTF-8"));
+        if (status != 200) throw new ApiException(status,result.optString("error", "请求失败（" + status + "）"));
+        return result;
+    }
+    private static String attachmentPath(String threadId)throws Exception {
+        return "/v1/attachments?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8");
+    }
+    String upload(String threadId, ComposerDraft.File file,InputStream input,long budget,java.util.function.LongConsumer progress)throws Exception{
+        String path=attachmentPath(threadId)+"&name="+java.net.URLEncoder.encode(file.name,"UTF-8");
+        HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();
+        connections.add(connection);
+        try{
+            connection.setSSLSocketFactory(socketFactory);
+            connection.setHostnameVerifier(verifier);
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(60000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Authorization","Bearer "+token);
+            connection.setRequestProperty("Content-Type","application/octet-stream");
+            connection.setRequestProperty("Accept","application/json");
+            connection.setDoOutput(true);
+            if(file.size>0)connection.setFixedLengthStreamingMode(file.size);
+            else connection.setChunkedStreamingMode(32768);
+            long sent;
+            try(java.io.OutputStream output=connection.getOutputStream()){
+                sent=ComposerDraft.stream(input,output,file.size,budget,progress);
+            }
+            JSONObject result=response(connection);
+            String id=result.getString("id");
+            if(id.isEmpty()||result.optLong("size",-1)!=sent)throw new Exception("上传回执与附件不一致");
+            return id;
+        }finally{connections.remove(connection);connection.disconnect();}
+    }
+    void dropUpload(String threadId,String id){
+        try{call("DELETE",attachmentPath(threadId)+"&id="+java.net.URLEncoder.encode(id,"UTF-8"),null,null,2000,2000);}
+        catch(Exception ignored){/* The gateway also expires unclaimed uploads. */}
     }
     byte[] file(String threadId,String id) throws Exception {
         String path="/v1/file?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8")+"&id="+java.net.URLEncoder.encode(id,"UTF-8");

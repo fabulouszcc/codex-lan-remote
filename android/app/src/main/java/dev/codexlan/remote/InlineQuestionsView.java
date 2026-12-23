@@ -10,7 +10,10 @@ final class InlineQuestionsView extends ScrollView {
     InlineQuestionsView(Context context,java.util.function.IntSupplier viewport){super(context);this.viewport=viewport;setFillViewport(false);setClipToPadding(false);}
     @Override protected void onMeasure(int width,int height){
         int available=viewport.getAsInt();if(available<=0)available=getResources().getDisplayMetrics().heightPixels;
-        int limit=Math.max(1,Math.round(available*.45f));int mode=View.MeasureSpec.getMode(height);
+        int densityLimit=Math.round(getResources().getDisplayMetrics().density*160);
+        int limit=Math.min(Math.round(available*.58f),available-densityLimit);
+        limit=Math.max(1,limit);
+        int mode=View.MeasureSpec.getMode(height);
         if(mode!=View.MeasureSpec.UNSPECIFIED)limit=Math.min(limit,View.MeasureSpec.getSize(height));
         super.onMeasure(width,View.MeasureSpec.makeMeasureSpec(limit,View.MeasureSpec.AT_MOST));
     }

@@ -8,6 +8,9 @@ import { networkInterfaces } from 'node:os';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { createGateway } from '../server/gateway.mjs';
 import { HistoryReader } from '../server/history-reader.mjs';
+import { ChatCreator } from '../server/chat-creator.mjs';
+import { resolveDesktopBinary } from '../server/desktop-binary.mjs';
+import { chatScope } from '../desktop/config.mjs';
 
 const run = promisify(execFile);
 async function saveJson(path, value) {
@@ -18,7 +21,8 @@ async function saveJson(path, value) {
 const configPath = resolve(process.argv[2] || '.local/gateway.local.json');
 if (!existsSync(configPath)) throw new Error('请先创建本地配置，参见 docs/手机测试指南.md');
 const config = JSON.parse((await readFile(configPath, 'utf8')).replace(/^\uFEFF/, ''));
-if (!Array.isArray(config.threads) || config.threads.length === 0 || config.threads.length > 8 || config.threads.some(thread => !/^[a-zA-Z0-9_-]{1,128}$/.test(thread.id))) throw new Error('请配置 1–8 个明确授权的聊天 ID');
+const { threads, allowSelectedChats } = chatScope(config, 8);
+const binary = allowSelectedChats ? await resolveDesktopBinary(config.codexBinary) : config.codexBinary;
 const host = config.host || '127.0.0.1';
 const localAddresses = Object.values(networkInterfaces()).flat().filter(Boolean).map(value => value.address);
 if (!localAddresses.includes(host) || ['0.0.0.0', '::'].includes(host)) throw new Error('监听 IP 必须是本机具体网卡地址');
@@ -43,8 +47,9 @@ const fingerprint = new X509Certificate(await readFile(certificatePath)).fingerp
 const devicesPath = resolve(secrets, 'devices.local.json');
 const devices = existsSync(devicesPath) ? JSON.parse(await readFile(devicesPath, 'utf8')) : [];
 // To revoke all clients, stop this service and remove devices.local.json.
-const historyReader = config.codexBinary ? new HistoryReader(config.codexBinary) : undefined;
-const bridge = new DesktopBridge(config.threads, { historyReader, allowSelectedChats: config.allowSelectedChats === true });
+const historyReader = binary ? new HistoryReader(binary) : undefined;
+const bridge = new DesktopBridge(threads, { historyReader, allowSelectedChats,
+  chatCreator: allowSelectedChats ? new ChatCreator(binary) : undefined });
 const gateway = createGateway({ tls: { pfx: await readFile(pfxPath), passphrase: identity.password }, bridge,
   deviceId: identity.deviceId, deviceName: config.name || '我的 Codex 电脑', devices,
   saveDevices: async value => saveJson(devicesPath, value) });
@@ -61,7 +66,7 @@ const pairing = { address: `https://${host.includes(':') ? `[${host}]` : host}:$
 await saveJson(resolve('.local/phone-pairing.local.json'), pairing);
 console.log(`远控服务已启动：${pairing.address}`);
 console.log('配对信息：.local/phone-pairing.local.json（10 分钟有效，仅保存在本机）');
-console.log(`授权聊天数量：${config.threads.length}。按 Ctrl+C 停止本服务。`);
+console.log(`聊天范围：${allowSelectedChats ? '全部聊天' : '已指定 ' + threads.length + ' 个会话'}。按 Ctrl+C 停止本服务。`);
 void bridge.connect();
 const close = () => { bridge.close(); gateway.server.closeAllConnections(); gateway.server.close(); };
 process.once('SIGINT', close); process.once('SIGTERM', close);

@@ -7,21 +7,43 @@ export const PINNED_SECTION_ID='01984de2-8f74-7c91-a3b2-5c5e937cf318';
 export async function desktopSidebar(root = process.env.CODEX_HOME || path.join(homedir(), '.codex')) {
   try { return JSON.parse(await readFile(path.join(root, '.codex-global-state.json'), 'utf8')); } catch { return {}; }
 }
-export function groupThreads(threads, state = {}) {
-  const projects = Object.values(state['local-projects'] || {});
+export function groupThreads(threads, state = {}, catalog) {
+  // Desktop migrated local projects to app-server. Its project/list ids and
+  // roots are canonical, while some sidebar preferences still use legacy ids.
+  const legacy = Object.values(state['local-projects'] || {});
+  const native = Array.isArray(catalog) && catalog.length > 0;
+  const projects = native ? catalog.map(p => ({
+    id: p.id, name: p.name, rootPaths: (p.roots || []).map(root => root.path).filter(Boolean),
+  })) : legacy;
+  const byId = new Map(projects.map(p => [p.id, p]));
+  const migrated = new Map();
+  if (native) {
+    for (const ids of Object.values(state['app-server-project-id-by-legacy-project-id-by-host'] || {})) {
+      for (const [old, id] of Object.entries(ids || {})) if (byId.has(id)) migrated.set(old, id);
+    }
+  }
+  const resolve = id => migrated.get(id) || id;
   const assignments = state['thread-project-assignments'] || {};
   const projectless = new Set(state['projectless-thread-ids'] || []);
   const order = state['project-order'] || [];
   const manual = state['sidebar-project-thread-orders'] || {};
   const prefs = state['electron-persisted-atom-state']?.['flat-project-sidebar-preferences-v1'] || {};
   const pinned=state._desktopPinnedIds??state['pinned-thread-ids']??[];
-  const pinnedProjects=state['pinned-project-ids']||[];
+  const pinnedProjects=(state['pinned-project-ids']||[]).map(resolve);
   const unified=state['electron-persisted-atom-state']?.['unified-sidebar-project-order-v1'];
-  const projectOrder=Array.isArray(unified)?unified.filter(id=>typeof id==='string'&&id.startsWith('codex:project:')).map(id=>id.slice(14)):order;
+  const projectOrder=Array.isArray(unified)?unified.filter(id=>typeof id==='string'&&id.startsWith('codex:project:')).map(id=>resolve(id.slice(14))):native?projects.map(p=>p.id):order;
   const normalized = value => String(value || '').replaceAll('\\', '/').replace(/\/$/, '').toLowerCase();
+  const roots = projects.flatMap(project => (project.rootPaths || []).filter(Boolean)
+    .map(value => ({project, root: normalized(value)}))).sort((a,b) => b.root.length-a.root.length);
   const result = threads.map((thread, index) => {
     const assigned = assignments[thread.id];
-    const project = projects.find(p => p.id === (assigned?.projectId || thread.projectId)) || (!projectless.has(thread.id) && !assigned && projects.filter(p => (p.rootPaths || []).some(root => normalized(thread.cwd) === normalized(root) || normalized(thread.cwd).startsWith(normalized(root) + '/'))).sort((a,b) => Math.max(...b.rootPaths.map(x=>x.length))-Math.max(...a.rootPaths.map(x=>x.length)))[0]);
+    const cwd = normalized(thread.cwd);
+    // The new desktop resolves unassigned sessions by an exact workspace
+    // root. A nested session is not automatically a member of its parent.
+    const explicit = native && thread.projectId !== undefined
+      ? thread.projectId : assigned?.projectId || thread.projectId;
+    const project = byId.get(resolve(explicit)) || (!projectless.has(thread.id) && (native || !assigned) && cwd
+      && roots.find(({root}) => cwd === root || (!native && cwd.startsWith(root + '/')))?.project);
     const section = thread.section;
     const pinIndex=pinned.indexOf(thread.id),isPinned=pinIndex>=0||section?.id===PINNED_SECTION_ID;
     const projectPinIndex=project?pinnedProjects.indexOf(project.id):-1;

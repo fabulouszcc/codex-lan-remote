@@ -52,6 +52,56 @@ test('background history sync neither follows nor enables control for unopened c
   assert.equal(bridge.entries.size,0);assert.deepEqual(client.enabled,[]);assert.deepEqual(client.historyRequests,[]);await assert.rejects(bridge.history('unknown'),/列表/);
 });
 
+test('explicit gateway allowlist limits catalog, history, selection and control to the same chats', async t => {
+  const reads = [], sent = [];
+  let listings = 0;
+  const reader = {
+    async list() {
+      listings++;
+      return [{id: 'active', name: 'Desktop title'}, {id: 'other', name: 'Unrelated title'}];
+    },
+    async turns(id) { reads.push(id); return structuredClone(stored); },
+    close() {},
+  };
+  const allowed = [{id: 'active', name: 'Authorized chat'}];
+  const {bridge, client} = fixture(allowed, {
+    allowSelectedChats: false, historyReader: reader, backgroundHistoryReader: reader,
+    chatCreator: { create() { assert.fail('creation is outside the configured scope'); } },
+  });
+  t.after(() => bridge.close());
+  client.startTurn = async id => { sent.push(id); };
+  assert.deepEqual(await bridge.catalog(), allowed);
+  await bridge.connect();
+  for (const id of ['other', 'missing']) {
+    await assert.rejects(bridge.history(id), /可同步列表/);
+    await assert.rejects(bridge.openThread(id), {code: 'THREAD_NOT_FOUND'});
+    await assert.rejects(bridge.command(id, {op: 'start', text: 'blocked'}));
+    await assert.rejects(bridge.modelOptions(id));
+    assert.equal(bridge.fileRoot(id), undefined);
+  }
+  await assert.rejects(bridge.createThread({baseThreadId:'active'}), /允许手机/);
+  await bridge.openThread('active');
+  assert.equal((await bridge.history('active')).turns[0].input, 'old question');
+  await bridge.command('active', {op: 'start', text: 'authorized'});
+  assert.deepEqual(sent, ['active']);
+  assert.deepEqual(await bridge.catalog(), allowed);
+  assert.deepEqual(bridge.snapshot().map(row => row.id), ['active']);
+  assert.equal(listings, 0);
+  assert.deepEqual([...new Set(reads)], ['active']);
+  assert.deepEqual([...new Set(client.historyRequests)], ['active']);
+  assert.deepEqual(client.enabled, []);
+});
+
+test('empty or missing gateway permission never opens an unrestricted catalog', async t => {
+  for (const value of [false, undefined, 'true']) {
+    const {bridge} = fixture([], {allowSelectedChats: value});
+    t.after(() => bridge.close());
+    assert.deepEqual(await bridge.catalog(), []);
+    await assert.rejects(bridge.history('other'), /可同步列表/);
+    await assert.rejects(bridge.openThread('other'), {code: 'THREAD_NOT_FOUND'});
+  }
+});
+
 test('desktop-completed input and requests from older turns never leave pending reply cards',()=>{
   const request={id:8,method:'tool/requestUserInput',params:{turnId:'active',questions:[{id:'answer',question:'Choose'}]}};
   const state={turns:[{turnId:'old',status:'inProgress',items:[{type:'agentMessage',id:'old-question',questions:[{title:'Historical'}]}]},{turnId:'active',status:'inProgress',items:[{type:'userInputResponse',requestId:8,completed:true}]}],requests:[request]};
@@ -155,6 +205,93 @@ test('mobile selection is validated against local catalog and is read-only unles
   await controlled.bridge.connect(); await controlled.bridge.openThread('other');
   assert.equal(controlled.bridge.entries.get('other').writable, true); assert.deepEqual(controlled.client.enabled, ['other']);
 });
+test('a legacy read-only catalog retains explicitly configured chats', async t => {
+  const pinned = { id: 'configured', name: 'Local label' };
+  const {bridge} = fixture([pinned]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await bridge.openThread('other');
+  bridge.historyReader.list = async () => [{id: 'other', name: 'Renamed'}];
+  bridge.catalogAt = 0;
+  assert.deepEqual(await bridge.catalog(), [{id: 'other', name: 'Renamed'}, pinned]);
+  assert.equal(bridge.snapshot().find(row => row.id === 'other').name, 'Renamed');
+  assert.equal(bridge.canSend('other'), false);
+  bridge.historyReader.list = async () => [];
+  bridge.catalogAt = 0;
+  assert.deepEqual(await bridge.catalog(),[pinned]);
+  assert.deepEqual(bridge.snapshot().map(row=>row.id),[pinned.id]);
+});
+
+test('all-chats mode never promotes a legacy config selection to a pinned conversation', async t => {
+  const legacy = {id: 'removed', name: 'Old project'};
+  const {bridge} = fixture([legacy], {allowSelectedChats:true});
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await assert.rejects(bridge.openThread(legacy.id), {code: 'THREAD_NOT_FOUND'});
+  assert.equal(bridge.canSend(legacy.id), false);
+  await bridge.openThread('other');
+  assert.equal(bridge.canSend('other'), true);
+  bridge.historyReader.list = async () => [{id:'other',name:'Renamed'}];
+  bridge.catalogAt = 0;
+  assert.deepEqual(await bridge.catalog(), [{id:'other',name:'Renamed'}]);
+  assert.equal(bridge.snapshot()[0].name, 'Renamed');
+  bridge.historyReader.list = async () => [];
+  bridge.catalogAt = 0;
+  await assert.rejects(bridge.openThread('other'), {code: 'THREAD_NOT_FOUND'});
+  await assert.rejects(bridge.history('other'), /可同步列表/);
+  assert.deepEqual(await bridge.catalog(), []);
+  assert.deepEqual(bridge.snapshot(), []);
+  assert.equal(bridge.canSend('other'), false);
+});
+
+test('a missing active chat stays visible until its live turn finishes', async t => {
+  const {bridge, client} = fixture([], {allowSelectedChats: true});
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await bridge.openThread('active');
+  const update = (revision, status) => client.emit('threadState', {conversationId:'active',
+    change:{type:'snapshot', revision, conversationState:{turns:[{turnId:'running',status,items:[]}]}}});
+  update(2, 'inProgress');
+  bridge.historyReader.list = async () => [];
+  bridge.catalogAt = 0;
+  assert.deepEqual((await bridge.catalog()).map(row => row.id), ['active']);
+  assert.equal(bridge.snapshot()[0].activeTurnId, 'running');
+  update(3, 'completed');
+  assert.deepEqual(await bridge.catalog(), []);
+  assert.deepEqual(bridge.snapshot(), []);
+});
+
+test('a newly created chat survives history indexing lag but can subsequently disappear', async t => {
+  const {bridge} = fixture([], {allowSelectedChats: true, chatCreator:{
+    async create() {return {id:'phone',name:'Phone chat'};}, async show() {},
+  }});
+  t.after(() => bridge.close());
+  bridge.historyReader.threadDirectories = new Map([['active', 'project']]);
+  await bridge.connect();
+  await bridge.createThread({baseThreadId:'active', name:'Phone chat'});
+  assert.ok((await bridge.catalog()).some(row => row.id === 'phone'));
+  bridge.historyReader.list = async () => [{id:'phone',name:'Now on desktop'}];
+  bridge.catalogAt = 0;
+  assert.equal((await bridge.catalog())[0].name, 'Now on desktop');
+  bridge.historyReader.list = async () => [];
+  bridge.catalogAt = 0;
+  assert.deepEqual(await bridge.catalog(), []);
+  await assert.rejects(bridge.openThread('phone'), {code:'THREAD_NOT_FOUND'});
+});
+
+test('list failures keep a complete cached catalog and never confirm a missing target', async t => {
+  const {bridge} = fixture([], {allowSelectedChats: true});
+  t.after(() => bridge.close());
+  const rows = await bridge.catalog();
+  bridge.historyReader.list = async () => {throw Error('temporary failure');};
+  bridge.catalogAt = 0;
+  assert.deepEqual(await bridge.catalog(), rows);
+  await bridge.openThread('other');
+  await assert.rejects(bridge.openThread('unknown'), {status:503});
+  bridge.historyReader.list = async () => [];
+  assert.deepEqual(await bridge.catalog(), []);
+  await assert.rejects(bridge.openThread('unknown'), {code:'THREAD_NOT_FOUND'});
+});
 test('current turn comes from the live owner, never an unfinished history snapshot', async t => {
   const { bridge, client } = fixture([{ id: 'active' }]); t.after(() => bridge.close());
   await bridge.connect();
@@ -165,4 +302,182 @@ test('current turn comes from the live owner, never an unfinished history snapsh
   assert.equal(bridge.snapshot()[0].activeTurnId, 'actual-turn');
   client.emit('disconnected');
   assert.equal(bridge.snapshot()[0].activeTurnId, '');
+});
+
+test('preselected chats load history even while desktop discovery stalls or fails', async t => {
+  const { bridge, client } = fixture([{id: 'active'}]);
+  t.after(() => bridge.close());
+  let rejectConnection;
+  client.initialized = false;
+  client.connect = () => new Promise((_, reject) => { rejectConnection = reject; });
+  const connecting = bridge.connect();
+  await new Promise(resolve => setImmediate(resolve));
+  const [row] = bridge.snapshot();
+  assert.equal(row.historyReady, true);
+  assert.equal(row.ready, false);
+  assert.equal(row.writable, false);
+  assert.equal(row.connectionMode, 'offline');
+  assert.equal(row.activeTurnId, '');
+  assert.match(row.connectionNotice, /仅可查看历史/);
+  assert.equal(row.turns[0].input, 'old question');
+  assert.ok(Object.values(row.capabilities).every(value => value === false));
+  rejectConnection(new Error('mock desktop unavailable'));
+  await connecting;
+  await assert.rejects(bridge.command('active', { op: 'start', text: 'blocked' }), /尚未就绪/);
+  assert.equal(bridge.snapshot()[0].historyReady, true);
+});
+
+test('native rollover keeps successive messages while persisted history lags and reconciles by ID', async t => {
+  const { bridge, client } = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  client.connectionMode = 'native';
+  client.capabilities = { start: true, steer: true };
+  const emit = (n, status = 'completed') => client.emit('threadState', {
+    conversationId: 'active', change: { type: 'snapshot', revision: n,
+      conversationState: { turns: [{ turnId: 'turn-' + n, status,
+        items: [{ id: 'm' + n, type: 'agentMessage', text: 'live ' + n }] }] } },
+  });
+  client.followThread = async () => emit(1);
+  await bridge.connect();
+  assert.deepEqual(bridge.snapshot()[0].turns.map(t => t.id), ['saved-turn', 'turn-1']);
+  let finishRead, reads = 0;
+  bridge.historyReader.turns = async () => {
+    if (++reads === 1) return new Promise(resolve => { finishRead = resolve; });
+    return [...stored, {id:'turn-1', status:'completed', agentMessages:['persisted 1']}];
+  };
+  emit(2);
+  emit(3, 'inProgress');
+  assert.equal(reads, 1);
+  const ids = ['saved-turn', 'turn-1', 'turn-2', 'turn-3'];
+  assert.deepEqual(bridge.snapshot()[0].turns.map(t => t.id), ids);
+  finishRead(stored);
+  await new Promise(resolve => setImmediate(resolve));
+  const [snapshot] = bridge.snapshot();
+  assert.equal(reads, 2);
+  assert.deepEqual(snapshot.turns.map(t => t.id), ids);
+  assert.deepEqual(snapshot.turns.slice(1).map(t => t.agentMessages[0]), ['persisted 1', 'live 2', 'live 3']);
+  assert.equal(snapshot.activeTurnId, 'turn-3');
+  client.emit('threadUnavailable', { conversationId: 'active' });
+  assert.equal(bridge.snapshot()[0].activeTurnId, '');
+  assert.equal(bridge.snapshot()[0].writable, false);
+  assert.deepEqual(bridge.snapshot()[0].turns.map(t => t.id), ids);
+});
+
+test('native cursorless tails keep the stored prefix and never append an edited answer twice',async t=>{
+  const { bridge, client } = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  client.connectionMode='native';
+  const timeline = [
+    {type:'user',id:'a',text:'repeat'},
+    ...Array.from({length:223},(_,i)=>({type:'tool',id:'t'+i,input:'x'.repeat(100),output:''})),
+    {type:'user',id:'b',text:'repeat'},
+    {type:'message',id:'z',text:'outdated'}
+  ];
+  bridge.historyReader.turns=async()=>[{id:'t',timeline}];
+  const emit=()=>client.emit('threadState',{conversationId:'active',change:{type:'snapshot',revision:1,
+    conversationState:{turns:[{turnId:'t',status:'inProgress',items:[
+      {type:'userMessage',id:'b',content:[{type:'text',text:'repeat'}]},
+      {type:'agentMessage',id:'z',text:'updated'}
+    ]}]}}});
+  client.followThread=async()=>emit();
+  await bridge.connect();
+  const [turn]=bridge.snapshot()[0].turns;
+  assert.equal(turn.input,'repeat\n\nrepeat');
+  assert.equal(turn.timeline.length,timeline.length);
+  assert.equal(turn.timeline.at(-1).text,'updated');
+  assert.deepEqual(turn.agentMessages,['updated']);
+  assert.deepEqual(turn.timeline.map(row=>row.id),timeline.map(row=>row.id));
+  client.emit('threadUnavailable',{conversationId:'active'});
+  bridge.historyReader.turns=async()=>[{id:'t',timeline},{id:'after',status:'completed',input:'after'}];
+  await bridge.loadPersisted(bridge.entries.get('active'),true);
+  assert.deepEqual(bridge.snapshot()[0].turns.map(row=>row.id),['t','after']);
+});
+
+test('legacy desktop only offers controls for authorized chats and supported backends', async t => {
+  const { bridge, client } = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await bridge.openThread('other');
+  await new Promise(resolve => setImmediate(resolve));
+  const [allowed, readOnly] = bridge.snapshot();
+  assert.equal(allowed.connectionMode, 'legacy');
+  assert.equal(allowed.writable, true);
+  assert.equal(allowed.capabilities.interrupt, true);
+  assert.equal(allowed.capabilities.approvals, true);
+  assert.equal(allowed.capabilities.model, false);
+  assert.equal(allowed.capabilities.queue, false);
+  assert.equal(readOnly.ready, true);
+  assert.equal(readOnly.writable, false);
+  assert.ok(Object.values(readOnly.capabilities).every(value => !value));
+  client.emit('disconnected');
+  assert.ok(bridge.snapshot().every(row => !row.ready && row.connectionMode === 'offline' && !row.writable));
+});
+
+test('native image views use the timestamp of the matching persistent event and never inherit a different path',async t=>{
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  client.connectionMode='native';
+  const live=[
+    {type:'imageView',id:'first',path:'/tmp/current.png'},
+    {type:'imageView',id:'second',path:'/tmp/changed.png'},
+    {type:'imageGeneration',id:'generated',status:'completed'},
+    {type:'imageGeneration',id:'blocked',status:'completed',savedPath:'/tmp/secrets/no.png'},
+  ];
+  const {turnMessages}=await import('../server/turn-timeline.mjs');
+  const history=turnMessages({id:'t',items:live.map((item,i)=>({
+    ...item,completedAtMs:1000+i,
+    ...(i===1?{path:'/tmp/old.png'}:i>=2?{savedPath:'/tmp/generated.png'}:{}),
+  }))},'active');
+  bridge.historyReader.turns=async()=>[{id:'t',...history}];
+  client.followThread=async()=>client.emit('threadState',{conversationId:'active',change:{type:'snapshot',revision:1,
+    conversationState:{id:'active',turns:[{turnId:'t',status:'completed',items:live}]}}});
+  await bridge.connect();
+  const rows=bridge.snapshot()[0].turns[0].timeline;
+  assert.equal(rows[0].files[0].observedAtMs,1000);
+  assert.equal(rows[0].files[0].id,history.timeline[0].files[0].id);
+  assert.equal(rows[1].files[0].name,'changed.png');
+  assert.equal(rows[1].files[0].observedAtMs,undefined);
+  assert.equal(rows[2].files[0].observedAtMs,1002);
+  assert.deepEqual(rows[3].files,[]);
+});
+
+test('native activity rows keep public command labels and agent numbering across partial windows',async t=>{
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  client.connectionMode='native';
+  const item=(id,agentThreadId,kind='started')=>({type:'subAgentActivity',id,agentThreadId,kind});
+  const command={id:'read',type:'commandExecution',status:'completed'};
+  const {turnMessages}=await import('../server/turn-timeline.mjs');
+  const history=turnMessages({id:'t',items:[
+    item('first','PRIVATE-A'),item('second','PRIVATE-B'),
+    {...command,activityPhase:{id:'PRIVATE',summary:'Reading',past:'Read'},commandActions:[{type:'read',path:'/PRIVATE/README.md'}]}
+  ]},'active');
+  const live=[item('second','PRIVATE-B'),command,item('again','PRIVATE-B','completed'),item('new','PRIVATE-C')];
+  bridge.historyReader.turns=async()=>[{id:'t',...history}];
+  client.followThread=async()=>client.emit('threadState',{conversationId:'active',change:{type:'snapshot',revision:1,
+    conversationState:{id:'active',turns:[{turnId:'t',status:'completed',items:live}]}}});
+  await bridge.connect();
+  const rows=bridge.snapshot()[0].turns[0].timeline;
+  assert.deepEqual(rows.map(row=>row.agentIndex),[1,2,undefined,2,3]);
+  assert.equal(rows[2].activityLabel,'Read');
+  assert.equal(rows[2].actionLabel,'README.md');
+  assert.equal(rows[3].action,'completed');
+  assert.ok(!JSON.stringify(rows).includes('PRIVATE'));
+});
+
+test('failed desktop handshake updates offline notice and never enables controls from history',async t=>{
+  const client=new Client();
+  client.initialized=false;
+  client.connect=async()=>{client.connectionNotice='请打开桌面窗口';throw Error('handshake failed');};
+  const bridge=new DesktopBridge([{id:'active'}],{clientFactory:()=>client,historyReader:{
+    async turns(){return structuredClone(stored);},close(){}
+  }});
+  t.after(()=>bridge.close());
+  let published=false;
+  bridge.on('changed',()=>{if(bridge.snapshot()[0].connectionNotice==='请打开桌面窗口')published=true;});
+  await bridge.connect();
+  const row=bridge.snapshot()[0];
+  assert.equal(published,true);
+  assert.equal(row.historyReady,true);
+  assert.equal(row.ready,false);
+  assert.equal(row.capabilities.start,false);
+  assert.equal(row.connectionNotice,'请打开桌面窗口');
 });

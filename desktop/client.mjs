@@ -1,12 +1,14 @@
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { readJson } from './config.mjs';
 import { fileURLToPath } from 'node:url';
-import { startBackgroundTask } from './autostart.mjs';
-export function dataRoot() {
-  if (process.env.CODEX_LAN_DATA_DIR) return process.env.CODEX_LAN_DATA_DIR;
-  if (!process.env.LOCALAPPDATA) throw Error('此插件需要 Windows 本地执行环境');
-  return join(process.env.LOCALAPPDATA, 'CodexLAN');
+import { startBackgroundTask, supportsAutoStart } from './autostart.mjs';
+export function dataRoot({ platform = process.platform, env = process.env, home = homedir() } = {}) {
+  if (env.CODEX_LAN_DATA_DIR) return env.CODEX_LAN_DATA_DIR;
+  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'CodexLAN');
+  if (!env.LOCALAPPDATA) throw Error('此插件需要 macOS 或 Windows 本地执行环境');
+  return join(env.LOCALAPPDATA, 'CodexLAN');
 }
 export async function adminCall(endpoint, path, body, timeoutMs = 30000) {
   const base = new URL(endpoint.origin);
@@ -37,7 +39,8 @@ async function findOrStartManager(root) {
   }
   throw Error('后台启动失败，请检查管理端口占用或用启动脚本查看错误');
 }
-export async function restoreAutoStart(root = dataRoot()) {
+export async function restoreAutoStart(root = dataRoot(), platform = process.platform) {
+  if (!supportsAutoStart(platform)) return null;
   const config = await readJson(join(root, 'config.local.json'), null);
   // Initialization is not permission to enable a previously disabled service.
   if (config?.autoStart !== true) return null;

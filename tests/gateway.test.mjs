@@ -9,22 +9,39 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { X509Certificate } from 'node:crypto';
 import { createGateway } from '../server/gateway.mjs';
+import { MobileAttachments } from '../server/mobile-attachments.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { gunzipSync } from 'node:zlib';
 import { fileReference } from '../server/chat-files.mjs';
 
 
 
-const directory = await mkdtemp(join(tmpdir(), 'codex-lan-tls-'));
-const keytool = process.env.CODEX_LAN_TEST_KEYTOOL || (process.platform === 'win32'
-  ? 'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\keytool.exe' : 'keytool');
-const run = promisify(execFile);
-const pfxPath = join(directory, 'test.p12'), certPath = join(directory, 'test.crt');
-await run(keytool, ['-genkeypair', '-alias', 'test', '-keyalg', 'RSA', '-validity', '2', '-dname', 'CN=localhost', '-ext', 'SAN=ip:127.0.0.1', '-storetype', 'PKCS12', '-keystore', pfxPath, '-storepass', 'test-password'], { windowsHide: true });
-await run(keytool, ['-exportcert', '-alias', 'test', '-keystore', pfxPath, '-storepass', 'test-password', '-file', certPath], { windowsHide: true });
-const tls = { pfx: await readFile(pfxPath), passphrase: 'test-password' };
-const certificate = new X509Certificate(await readFile(certPath));
-await rm(directory, { recursive: true });
+async function loopbackIdentity() {
+  const directory = await mkdtemp(join(tmpdir(), 'codex-lan-tls-'));
+  const run = promisify(execFile);
+  const certPath = join(directory, 'test.crt');
+  try {
+    // On macOS the system keytool stub needs a separately installed JDK.
+    // The desktop runtime already uses the system OpenSSL executable.
+    if (process.platform === 'darwin' && !process.env.CODEX_LAN_TEST_KEYTOOL) {
+      const keyPath = join(directory, 'test.key');
+      await run('/usr/bin/openssl', ['req', '-x509', '-batch', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+        '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyPath, '-out', certPath]);
+      const cert = await readFile(certPath);
+      return { tls: { key: await readFile(keyPath), cert }, certificate: new X509Certificate(cert) };
+    }
+    const keytool = process.env.CODEX_LAN_TEST_KEYTOOL || (process.platform === 'win32'
+      ? 'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\keytool.exe' : 'keytool');
+    const pfxPath = join(directory, 'test.p12');
+    await run(keytool, ['-genkeypair', '-alias', 'test', '-keyalg', 'RSA', '-validity', '2', '-dname', 'CN=localhost', '-ext', 'SAN=ip:127.0.0.1', '-storetype', 'PKCS12', '-keystore', pfxPath, '-storepass', 'test-password'], { windowsHide: true });
+    await run(keytool, ['-exportcert', '-alias', 'test', '-keystore', pfxPath, '-storepass', 'test-password', '-file', certPath], { windowsHide: true });
+    const tls = { pfx: await readFile(pfxPath), passphrase: 'test-password' };
+    return { tls, certificate: new X509Certificate(await readFile(certPath)) };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+const { tls, certificate } = await loopbackIdentity();
 
 class FakeBridge extends EventEmitter {
   count = 0;
@@ -42,6 +59,22 @@ test('missing chat selection is distinct from a transport or permission failure'
   assert.equal((await f.request('GET','/v1/threads',undefined,headers)).status,200);
   assert.equal((await f.request('GET','/v1/state',undefined,headers)).status,200);
   f.bridge.openThread=async()=>{throw Error('Permission denied');};assert.equal((await f.request('POST','/v1/select',{threadId:'private'},headers)).status,403);
+});
+
+test('an initial catalog failure returns 503 until the desktop can confirm the list', async t => {
+  const historyReader={async list(){throw Error('unavailable');}, close(){}};
+  const bridge=new DesktopBridge([{id:'configured',name:'Configured chat'}],{allowSelectedChats:true,historyReader});
+  t.after(()=>bridge.close());
+  const f=await fixture(t,{bridge}), token=await f.pair(), headers={authorization:'Bearer '+token};
+  const list=()=>f.request('GET','/v1/threads',undefined,headers);
+  const select=()=>f.request('POST','/v1/select',{threadId:'unknown'},headers);
+  assert.equal((await list()).status,503);
+  assert.equal((await select()).status,503);
+  historyReader.list=async()=>[];
+  // In all-chats mode an old startup selection cannot override a confirmed empty catalog.
+  assert.deepEqual((await list()).data.threads,[]);
+  assert.equal((await f.request('POST','/v1/select',{threadId:'configured'},headers)).status,404);
+  assert.equal((await select()).status,404);
 });
 
 test('chat creation retries share one operation and require pairing',async t=>{
@@ -66,6 +99,22 @@ test('model discovery requires pairing and a known chat',async t=>{
   const response=await request('GET','/v1/models?threadId=allowed-chat',undefined,headers);assert.equal(response.status,200);assert.equal(response.data.models[0].model,'available');
 });
 
+test('gateway forwards a complete next-turn model selection once, rejecting unrelated operations',async t=>{
+  const f=await fixture(t),token=await f.pair();
+  const headers={authorization:'Bearer '+token,'idempotency-key':'selected-next-turn-once'};
+  const body={op:'start',threadId:'allowed-chat',text:'test',model:'one',effort:'high'};
+  const received=[];
+  f.bridge.command=async(id,command)=>{received.push({id,command});return {accepted:true};};
+  for (const invalid of [{model:[]},{effort:null},{effort:undefined},{op:'steer'},{op:'queue'},
+    {op:'interrupt'},{thinking:'high'},{serviceTier:'priority'}]){
+    assert.equal((await f.request('POST','/v1/command',{...body,...invalid},headers)).status,400);
+  }
+  assert.equal((await f.request('POST','/v1/command',body,headers)).status,200);
+  assert.equal((await f.request('POST','/v1/command',body,headers)).status,200);
+  assert.equal((await f.request('POST','/v1/command',{...body,effort:'low'},headers)).status,409);
+  assert.deepEqual(received,[{id:'allowed-chat',command:body}]);
+});
+
 test('account quota is available only to paired clients',async t=>{
   const f=await fixture(t);f.bridge.usage=async()=>({available:true,primary:{remainingPercent:60,windowDurationMins:300,resetsAt:12345},secondary:null,updatedAt:1,stale:false});
   assert.equal((await f.request('GET','/v1/usage')).status,401);
@@ -78,7 +127,7 @@ async function fixture(t, options = {}) {
   gateway.server.listen(0, '127.0.0.1'); await once(gateway.server, 'listening');
   t.after(async () => { gateway.server.closeAllConnections(); await new Promise(resolve => gateway.server.close(resolve)); });
   const request = (method, path, value, headers = {}, trust = true) => new Promise((resolve, reject) => {
-    const payload = value === undefined ? null : Buffer.from(JSON.stringify(value));
+    const payload = value === undefined ? null : Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
     const req = https.request({ hostname: '127.0.0.1', port: gateway.server.address().port, path, method,
       ca: trust ? certificate.toString() : undefined,
       headers: { ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}), ...headers } }, response => {
@@ -230,4 +279,46 @@ test('file bytes require pairing and an exact file reference in the authorized c
   assert.equal((await f.request('GET','/v1/file?threadId=other&id='+ref.id,undefined,headers)).status,403);
   assert.equal((await f.request('GET','/v1/file?threadId=allowed-chat&id=unknown&path='+encodeURIComponent(join(root,'result.txt')),undefined,headers)).status,403);
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);assert.equal((await f.request('GET',route,undefined,headers)).status,401);
+});
+
+test('uploads are authenticated, file handles never cross devices or chats and retries send only once',async t=>{
+  const root = await mkdtemp(join(tmpdir(),'codex-mobile-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const f = await fixture(t,{uploads:new MobileAttachments(root)});
+  const auth = {authorization:'Bearer '+await f.pair()}, other = {authorization:'Bearer '+await f.pair()};
+  const url = '/v1/attachments?threadId=allowed-chat&name='+encodeURIComponent('测试 1.pdf');
+  const bytes = Buffer.from('sample'), headers = {...auth,'content-type':'application/octet-stream'};
+  const commands = '/v1/commands?threadId=allowed-chat';
+  assert.equal((await f.request('GET',commands)).status,401);
+  assert.equal((await f.request('POST',url,bytes)).status,401);
+  assert.equal((await f.request('POST',url,bytes,headers)).status,403);
+  f.bridge.snapshot=()=>['allowed-chat','other-chat'].map(id=>({id,ready:true,writable:true}));
+  f.bridge.commands=async()=>({commands:[{name:'status'}],skills:[]});
+  assert.deepEqual((await f.request('GET',commands,undefined,auth)).data,await f.bridge.commands());
+  assert.equal((await f.request('POST',url,bytes,auth)).status,415);
+  const file=await f.request('POST',url,bytes,headers);
+  assert.equal(file.status,200);
+  const {id}=file.data;
+  assert.deepEqual(file.data,{id,name:'测试 1.pdf',kind:'file',size:bytes.length});
+  const base = {threadId:'allowed-chat',op:'start',text:'',attachmentIds:[id]};
+  const send = (value,key,session=auth)=>f.request('POST','/v1/command',value,{...session,'idempotency-key':'attachment-request-'+key});
+  assert.equal((await send({...base,attachments:[{path:'/private'}]},'path')).status,400);
+  assert.equal((await send({...base,skill:{path:'/private'}},'skill')).status,400);
+  assert.equal((await send({...base,localImage:'/private'},'unknown')).status,400);
+  assert.equal((await send({...base,skillId:'../x'},'invalid')).status,400);
+  assert.equal((await send({...base,attachmentIds:[id,id]},'dup')).status,400);
+  assert.equal((await send(base,'device',other)).status,403);
+  assert.equal((await send({...base,threadId:'other-chat'},'thread')).status,403);
+  const delivered=[];
+  f.bridge.command=async(threadId,command)=>{delivered.push(command);return {accepted:true};};
+  const results = await Promise.all([send(base,'same'),send(base,'same')]);
+  assert.deepEqual(results.map(row=>row.status),[200,200]);
+  assert.equal(delivered.length,1);
+  assert.deepEqual(await readFile(delivered[0].attachments[0].path),bytes);
+  assert.equal((await send(base,'again')).status,403);
+  const second = (await f.request('POST',url,bytes,headers)).data;
+  const remove = session=>f.request('DELETE',url+'&id='+second.id,undefined,session);
+  assert.equal((await remove(other)).status,403);
+  assert.equal((await remove(auth)).status,200);
+  assert.equal((await remove(auth)).status,403);
 });

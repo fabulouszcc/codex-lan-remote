@@ -1,13 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readdir, stat, writeFile, readFile } from 'node:fs/promises';
+import { connect, createSecureContext, createServer } from 'node:tls';
+import { X509Certificate } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
 import { createManager } from '../desktop/manager.mjs';
-import { ConfigStore, validateConfig, assertNoSubnetConflict, dpapi, addresses } from '../desktop/config.mjs';
+import { ConfigStore, validateConfig, chatScope, assertNoSubnetConflict, dpapi, addresses } from '../desktop/config.mjs';
 import { EasyTierManager } from '../desktop/easytier.mjs';
+import { managerLockOwnerAlive } from '../desktop/manager-lock.mjs';
+import { GatewayRuntime } from '../desktop/runtime.mjs';
+test('manager lock rejects a reused PID without killing its unrelated process', async () => {
+  const calls=[];
+  assert.equal(await managerLockOwnerAlive(123,1000,{kill:(pid,signal)=>calls.push([pid,signal]),startedAt:async()=>5000}),false);
+  assert.deepEqual(calls,[[123,0]]);
+  assert.equal(await managerLockOwnerAlive(123,5000,{kill:()=>{},startedAt:async()=>1000}),true);
+  assert.equal(await managerLockOwnerAlive(123,1000,{kill:()=>{},startedAt:async()=>{throw Error('denied');}}),true);
+  assert.equal(await managerLockOwnerAlive(123,1000,{kill:()=>{throw Object.assign(Error('gone'),{code:'ESRCH'});}}),false);
+});
 const assets = new URL('../desktop/web/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
 async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
@@ -19,7 +31,7 @@ async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
   const runtime = { status: () => ({ running }), stop: async () => { running = false; }, start: async () => { if (++calls <= failCount) throw Error('network not ready'); running = true; } };
   const easytier = { status: () => ({ owned: false }), stop: async () => {} };
   const store = { load: async () => saved, public: async () => saved, save: async input => Object.assign(saved, input) };
-  const manager = await createManager({ root, assets: decodeURIComponent(assets), port: 0, runtime, easytier, store, restoreDelays: [20] });
+  const manager = await createManager({ root, platform:'win32', assets: decodeURIComponent(assets), port: 0, runtime, easytier, store, restoreDelays: [20] });
   t.after(() => manager.close());
   const post = (path, body = {}) => fetch(new URL(path, manager.url), { method: 'POST', headers: { authorization: 'Bearer ' + manager.token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
   return { manager, calls: () => calls, post };
@@ -61,7 +73,7 @@ test('saving auto-start synchronizes only the explicitly configured manager inte
   const runtime={status:()=>({running:false}),stop:async()=>{}};
   const easytier={status:()=>({owned:false}),stop:async()=>{}};
   const store={load:async()=>saved,public:async()=>saved,save:async value=>{saved=value;return value;}};
-  const manager=await createManager({root,assets:decodeURIComponent(assets),port:0,runtime,easytier,store,syncAutoStart:async path=>{assert.equal(path,root);calls.push(saved.autoStart);}});t.after(()=>manager.close());
+  const manager=await createManager({root,platform:'win32',assets:decodeURIComponent(assets),port:0,runtime,easytier,store,syncAutoStart:async path=>{assert.equal(path,root);calls.push(saved.autoStart);}});t.after(()=>manager.close());
   for(const autoStart of [true,false]) {
     const response=await fetch(new URL('/api/config',manager.url),{method:'POST',headers:{authorization:'Bearer '+manager.token,'content-type':'application/json'},body:JSON.stringify({autoStart})});
     assert.equal(response.status,200);
@@ -84,7 +96,7 @@ test('generate-and-apply validates mobile CIDR before changing LAN, then starts 
   await store.save({mode:'existing',host,port:9443,allowSelectedChats:true});let starts=0,rotations=0;
   const runtime={active:{config:{...validateConfig(await store.load()),secretCipher:undefined}},status:()=>({running:true}),stop:async()=>{},start:async config=>{starts++;runtime.active={config};},pairing:rotate=>{if(rotate)rotations++;return{address:`https://${runtime.active.config.host}:9443`,fingerprint:'a'.repeat(64),code:`test_${rotations}`,expiresAt:'2100-01-01T00:00:00Z'};}};
   const easytier={child:null,status:()=>({owned:false}),start:async()=>{easytier.child={};},stop:async()=>{easytier.child=null;}};
-  const manager=await createManager({root,assets:decodeURIComponent(assets),port:0,runtime,easytier,store});t.after(()=>manager.close());
+  const manager=await createManager({root,platform:'win32',assets:decodeURIComponent(assets),port:0,runtime,easytier,store});t.after(()=>manager.close());
   const input={mode:'bundled',apply:true,rotate:true,phoneCidr:'invalid',config:{mode:'bundled',host,port:9443,allowSelectedChats:true,easytier:{name:'fixture',cidr:host+'/24',peers:['tcp://example.invalid:11010'],listenPort:11011,rpcPort:15899}}};
   const request=()=>fetch(new URL('/api/pairing',manager.url),{method:'POST',headers:{authorization:'Bearer '+manager.token,'content-type':'application/json'},body:JSON.stringify(input)});
   assert.equal((await request()).status,400);assert.equal(starts,0);assert.equal((await store.load()).mode,'existing');assert.equal(rotations,0);
@@ -129,6 +141,36 @@ test('local admin rejects missing token, hostile origin, rebinding and oversized
   assert.equal((await fetch(origin + '/api/anything', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{}' })).status, 404);
   const html = await fetch(origin + '/'); assert.equal(html.status, 200); assert.ok(html.headers.get('content-security-policy').includes("script-src 'self'"));
   assert.ok(!(await html.text()).includes(manager.token));
+});
+test('paired phones get all chats by default while older explicit lists stay restricted', () => {
+  const defaults = { allowSelectedChats: true, threads: [] };
+  assert.deepEqual(chatScope({}), defaults);
+  assert.deepEqual(chatScope({ threads: [] }), defaults);
+  const threads = [{ id: 'desktop-chat', name: 'Fixture' }];
+  assert.deepEqual(chatScope({ threads }), { allowSelectedChats: false, threads });
+  assert.equal(chatScope({ threads, allowSelectedChats: true }).allowSelectedChats, true);
+  for (const bad of [{ allowSelectedChats: false }, { allowSelectedChats: 'false' }, { threads: {} }, { threads: [{}] }]) {
+    assert.throws(() => chatScope(bad), /聊天/);
+  }
+});
+test('new LAN profiles persist all chats without requiring IDs', async t => {
+  const host = addresses()[0]?.address;
+  if (!host) return t.skip('No IPv4 interface');
+  const root = await mkdtemp(join(tmpdir(), 'codex-lan-scope-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new ConfigStore(root);
+  await store.save({ mode: 'existing', host, port: 9443 });
+  const saved = await store.load();
+  assert.equal(saved.allowSelectedChats, true);
+  assert.deepEqual(saved.threads, []);
+  const threads = [{ id: 'project-chat', name: 'Fixture' }];
+  await store.save({ mode: 'existing', host, port: 9443, threads });
+  const edited = await store.save({ mode: 'existing', host, port: 9444 });
+  assert.equal(edited.allowSelectedChats, false);
+  assert.deepEqual(edited.threads, threads);
+  const all = await store.save({ mode: 'existing', host, port: 9444, allowSelectedChats: true, threads: [] });
+  assert.equal(all.allowSelectedChats, true);
+  assert.deepEqual(all.threads, []);
 });
 test('existing network config never needs EasyTier binaries or credentials and does not persist unknown fields', async () => {
   const host = addresses()[0]?.address; if (!host) return;
@@ -179,4 +221,107 @@ test('LAN and external profiles preserve bundled parameters and encrypted secret
   assert.equal(value.profiles.existing.port,9446);assert.equal(value.profiles.external.port,9447);assert.deepEqual(value.easytier,et);assert.equal(value.secretCipher,'opaque-test-cipher');
   await store.save({mode:'bundled',host:'10.90.0.1',port:9448,allowSelectedChats:true,easytier:et,networkSecret:''});value=await store.load();
   assert.equal(value.profiles.existing.port,9446);assert.equal(value.profiles.external.port,9447);assert.equal(value.profiles.bundled.port,9448);assert.equal(value.secretCipher,'opaque-test-cipher');assert.equal((await store.public()).secretCipher,undefined);
+});
+
+test('macOS saves the selected desktop binary and rejects unsupported operations before they take effect', async t => {
+  const root = await mkdtemp(join(tmpdir(),'codex-lan-darwin-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const binary = join(root,'ChatGPT.app/Contents/Resources/codex');
+  const store = new ConfigStore(root);
+  let started = 0;
+  const runtime = {
+    status: () => ({ running:false }), stop: async () => {},
+    start: async config => { started++; runtime.active = {config}; },
+    pairing: () => ({address:'https://example.invalid:9443', fingerprint:'a'.repeat(64), code:'fixture'})
+  };
+  const unexpected = () => assert.fail('no bundled EasyTier or login integration on macOS');
+  const manager = await createManager({
+    root, platform:'darwin', assets:decodeURIComponent(assets), port:0, runtime, store,
+    easytier:{status:unexpected,stop:unexpected,start:unexpected}, syncAutoStart:unexpected,
+    detectBinary: async configured => configured || binary
+  });
+  t.after(() => manager.close());
+  const post = (path, body = {}) => fetch(new URL('/api/' + path,manager.url), {
+    method:'POST', headers:{authorization:'Bearer '+manager.token,'content-type':'application/json'}, body:JSON.stringify(body)
+  });
+  const state = await manager.status();
+  assert.equal(state.platform,'darwin');
+  assert.deepEqual(state.capabilities,{bundledEasyTier:false,elevate:false,autoStart:false});
+  assert.equal(state.easytier.owned,false);
+  assert.equal(state.detectedCodexBinary,binary);
+  for (const route of ['elevate','easytier-stop']) assert.equal((await post(route)).status,400);
+  assert.equal((await post('config',{autoStart:true})).status,400);
+  assert.equal((await post('config',{mode:'bundled'})).status,400);
+  assert.equal((await post('pairing',{mode:'bundled',apply:true,config:{mode:'bundled'}})).status,400);
+  assert.equal(await store.load(),null);
+  await writeFile(store.path,JSON.stringify({mode:'bundled',autoStart:true}));
+  await assert.rejects(manager.start(),/仅支持局域网/);
+  await manager.restore();
+  assert.equal(started,0);
+  const qr = await fetch(new URL('/qrcode.js', manager.url));
+  assert.equal(qr.status,200); assert.match(await qr.text(),/qrcode/);
+  const host = addresses()[0]?.address;
+  if (!host) return;
+  const config = {mode:'existing',host,port:9443,allowSelectedChats:true,codexBinary:''};
+  assert.equal((await post('config',config)).status,200);
+  assert.equal((await store.load()).codexBinary,binary);
+  const result = await post('pairing',{mode:'existing',apply:true,config});
+  assert.equal(result.status,200);
+  assert.equal(started,1); assert.equal(runtime.active.config.codexBinary,binary);
+  assert.equal((await result.json()).easytier,undefined);
+  assert.equal((await post('stop')).status,200);
+});
+
+test('macOS generates a private Node-compatible PKCS#12 identity once', {skip:process.platform!=='darwin'},async t=>{
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-mac-cert-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const first=new GatewayRuntime(root);
+  await first.prepareIdentity();
+  const secrets=join(root,'secrets');
+  const files=await readdir(secrets);
+  assert.deepEqual(files.sort(),['gateway-identity.local.json','gateway.crt','gateway.p12']);
+  assert.equal((await stat(secrets)).mode & 0o777,0o700);
+  for (const file of files) assert.equal((await stat(join(secrets,file))).mode & 0o777,0o600);
+  assert.doesNotThrow(()=>createSecureContext(first.tls));
+  assert.throws(()=>createSecureContext({...first.tls,passphrase:'wrong'}));
+  const cert=new X509Certificate(await readFile(join(secrets,'gateway.crt')));
+  assert.equal(first.identity.fingerprint,cert.fingerprint256.replaceAll(':','').toLowerCase());
+  // The certificate seen by the phone must be the exact one advertised by the QR.
+  const listener=createServer(first.tls,socket=>socket.end());
+  await new Promise((resolve,reject)=>{
+    listener.once('error',reject);
+    listener.listen(0,'127.0.0.1',resolve);
+  });
+  try {
+    const remoteFingerprint=await new Promise((resolve,reject)=>{
+      const client=connect({host:'127.0.0.1',port:listener.address().port,servername:'codex-lan.local',ca:cert.toString()});
+      client.once('error',reject);
+      client.once('secureConnect',()=>{
+        resolve(client.getPeerCertificate().fingerprint256);
+        client.end();
+      });
+    });
+    assert.equal(remoteFingerprint,cert.fingerprint256);
+  } finally { await new Promise(resolve=>listener.close(resolve)); }
+  const reopened=new GatewayRuntime(root);
+  await reopened.prepareIdentity();
+  assert.equal(reopened.identity.deviceId,first.identity.deviceId);
+  assert.equal(reopened.identity.fingerprint,first.identity.fingerprint);
+  assert.ok(reopened.tls.pfx.equals(first.tls.pfx));
+});
+
+test('an orphaned certificate is never silently overwritten during identity creation',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-incomplete-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const secrets=join(root,'secrets');await mkdir(secrets);
+  const crt=join(secrets,'gateway.crt');await writeFile(crt,'previous certificate');
+  await assert.rejects(new GatewayRuntime(root).prepareIdentity(),/身份配置缺失/);
+  assert.equal(await readFile(crt,'utf8'),'previous certificate');
+});
+
+test('gateway status distinguishes cached history from a writable live chat without disclosing message text',()=>{
+  const runtime=new GatewayRuntime('unused');
+  const chat={id:'fixture',name:'test',ready:false,writable:false,historyReady:true,connectionMode:'offline',connectionNotice:'history only'};
+  runtime.active={config:{mode:'existing',host:'192.0.2.1',port:9443},bridge:{snapshot:()=>[{...chat,turns:['private']}]},gateway:{listDevices:()=>[]}};
+  assert.deepEqual(runtime.status().chats,[chat]);
 });

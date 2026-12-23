@@ -1,7 +1,7 @@
 package dev.codexlan.remote;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.os.Bundle;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -18,10 +18,45 @@ public final class MainActivity extends Activity {
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ChatFiles chatFiles=new ChatFiles(this);
     private AppUpdates appUpdates;
+    private Dialog settingsDialog;
+    private SettingsHome settingsHome;
     private int background,foreground,muted,accent;
     private UiPalette palette;
     private int surface(int r,int g,int b){return UiPalette.color(this,Color.rgb(r,g,b));}
-    private SecureSession storage;
+    private ComputerStore storage;
+    private String computerName = "", modeForComputer = "lan", vpnTarget = "";
+    private boolean switchingComputer, draftEtSelected;
+    private String currentKey() { return api == null ? "" : api.fingerprint; }
+    private String etTarget() { return connectionGuideVisible ? "" : currentKey(); }
+    private String computerLabel() { return computerName.isEmpty() ? "当前电脑" : computerName; }
+    private String notificationThread(android.content.Intent intent) {
+        String computer = intent.getStringExtra("computer");
+        android.net.Uri uri = intent.getData();
+        if (computer == null && uri != null && "codexlan".equals(uri.getScheme()) && !uri.getPathSegments().isEmpty())
+            computer = uri.getPathSegments().get(0);
+        if (computer != null && !computer.equals(currentKey())) return "";
+        return intent.getStringExtra("threadId");
+    }
+    private void reopenComputer() {
+        if (switchingComputer) return;
+        switchingComputer = true;
+        closeSettings();
+        generation++;
+        renderRevision++;
+        if (api != null) api.cancel();
+        setIntent(new android.content.Intent(this,MainActivity.class));
+        recreate();
+    }
+    private boolean pairingChanged(JSONObject saved) {
+        return saved != null && (api == null || !api.fingerprint.equals(saved.optString("fingerprint"))
+                || !api.token.equals(saved.optString("token")));
+    }
+    private void loadComputer(JSONObject saved) throws Exception {
+        if (saved == null) return;
+        api = new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
+        computerName = saved.optString("name");
+        modeForComputer = saved.optString("networkMode","lan");
+    }
     private RemoteApi api;
     private volatile int generation;
     private boolean visible;
@@ -39,7 +74,12 @@ public final class MainActivity extends Activity {
     private PopupWindow usagePopup;
     private TextView usagePrimary,usageSecondary,usageUpdated;
     private EditText composer;
+    private ComposerTools tools;
+    private String composeKey(){return api==null?"":modelCacheKey(api,selectedThreadId);}
+    private void updateComposer(){setButtons(currentThread!=null&&currentThread.optBoolean("ready"));}
     private Button send;
+    private ImageButton microphone;
+    private final NextTurnModels nextModels=new NextTurnModels();
     private SpeechInput speechInput;
     private VoiceModels voiceModels;
     private boolean voiceUpdating;
@@ -59,8 +99,13 @@ public final class MainActivity extends Activity {
         cancelVoice();if(voiceModels==null)voiceModels=new VoiceModels(this);voiceModels.open(useAfter?()->{if(visible&&!isFinishing())beginVoiceInput();}:null);
     }
     private void microphoneSettings(){
-        android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"麦克风权限");TextView detail=text("语音输入需要麦克风权限。请在系统应用设置中将麦克风设为“仅在使用应用时允许”，返回后再次长按开始。\n\n如果已允许仍无法录音，请检查系统麦克风访问开关，以及是否有其他应用正在占用麦克风。",15,foreground);detail.setPadding(dp(8),dp(12),dp(8),dp(18));page.addView(detail);
-        Button settings=button("打开系统设置");page.addView(settings);settings.setOnClickListener(v->{dialog.dismiss();try{startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName())));}catch(Exception error){toast("请在系统设置 → 应用 → Codex LAN → 权限中开启麦克风");}});Button back=button("暂不开启");back.setBackground(rounded(surface(48,48,48),16));back.setTextColor(foreground);page.addView(back);back.setOnClickListener(v->dialog.dismiss());dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(Math.min(dp(400),getResources().getDisplayMetrics().widthPixels-dp(32)),-2);
+        new AppSheet(this,"麦克风权限","mic")
+            .message("在系统设置中允许 Codex LAN 使用麦克风，返回后再点麦克风开始输入。\n\n如果已授权，请检查系统麦克风开关，或关闭正在录音的其他应用。")
+            .primary("打开系统设置",()->{
+                try{startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:"+getPackageName())));}
+                catch(Exception e){toast("请在系统设置 → 应用 → Codex LAN → 权限中开启麦克风");}
+            }).cancel("暂不开启").show();
     }
     private void cancelVoice(){if(speechInput!=null)speechInput.cancel();voiceStatus="";}
     private void openVoiceInput(){
@@ -84,8 +129,7 @@ public final class MainActivity extends Activity {
     private String modelOpenWanted="";
     private TextView railPreviewTitle,railPreviewPrompt,railPreviewReply;
     private String railChat="",railPreviewContent="";
-    private final java.util.Map<String,String> questionDrafts=new java.util.HashMap<>();
-    private final java.util.Map<String,String> secretQuestionDrafts=new java.util.HashMap<>();
+    private final java.util.Map<String,QuestionAnswers> questionDrafts=new java.util.LinkedHashMap<>();
     private final java.util.Set<String> expandedTools = new java.util.HashSet<>();
     private final java.util.Map<String, String> drafts = new java.util.HashMap<>();
     private final SentMessages sentMessages=new SentMessages();
@@ -95,6 +139,11 @@ public final class MainActivity extends Activity {
     private LinearLayout questionContent;
     private String questionSignature="",questionChat="";
     private ChatAdapter chatAdapter;
+    private ConversationViews conversation;
+    private RunClock runClock;
+    private final java.util.Set<String> collapsedImages=new java.util.HashSet<>();
+    private final java.util.Set<String> expandedWork = new java.util.HashSet<>();
+    private java.util.List<ChatRows.Row> fullTranscript=java.util.Collections.emptyList();
     private final ExecutorService renderWorker = Executors.newSingleThreadExecutor();
     private final android.os.Handler renderHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private int renderRevision;
@@ -127,13 +176,18 @@ public final class MainActivity extends Activity {
     private boolean isSending(){return commands.pending(selectedThreadId);}
     private final Runnable themeClock=new Runnable(){public void run(){if(!visible)return;if(palette!=null&&new UiPalette(MainActivity.this).dark!=palette.dark){recreate();return;}renderHandler.postDelayed(this,60000);}};
     private boolean restoreVpnPermission,networkRestoreAttempted;
+    private boolean otherVpnInUse() {
+        android.net.ConnectivityManager manager=getSystemService(android.net.ConnectivityManager.class);
+        android.net.NetworkCapabilities caps=manager.getNetworkCapabilities(manager.getActiveNetwork());
+        return caps!=null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+    }
     private void restoreSavedNetwork(){
-        if(api==null||EasyTierVpnService.running||restoreVpnPermission||networkRestoreAttempted||!"easytier".equals(getPreferences(MODE_PRIVATE).getString("networkMode","lan")))return;
+        if(api==null||EasyTierVpnService.running||restoreVpnPermission||networkRestoreAttempted||!"easytier".equals(modeForComputer))return;
         try{
-            if(new SecureSession(this,"easytier").load()==null)return;
+            if(storage.et(currentKey())==null || otherVpnInUse())return;
             networkRestoreAttempted=true;
             android.content.Intent permission=android.net.VpnService.prepare(this);
-            if(permission==null)startForegroundService(new android.content.Intent(this,EasyTierVpnService.class));
+            if(permission==null)EasyTierVpnService.start(this,currentKey());
             else{restoreVpnPermission=true;startActivityForResult(permission,206);}
         }catch(Exception ignored){toast("自动组网未启动，请在设置中检查 EasyTier");}
     }
@@ -144,7 +198,7 @@ public final class MainActivity extends Activity {
         if(!renderHandler.hasCallbacks(flushRows)){deferredFirst=scroll.getFirstVisiblePosition();deferredTop=firstRowTop();renderHandler.postDelayed(flushRows,250);}
     }
     private void flushRowsWhenStill(){
-        if(isDestroyed()||deferredRows==null)return;
+        if(isDestroyed()||deferredRows==null||!visible)return;
         int first=scroll.getFirstVisiblePosition(),top=firstRowTop();
         // Native lists can miss IDLE when a fling is interrupted by selection
         // or layout. Observe actual movement instead of waiting indefinitely.
@@ -157,18 +211,40 @@ public final class MainActivity extends Activity {
     private TextView queueChip;
     private TextView sendModeChoice;
     private String sendMode(){return getPreferences(MODE_PRIVATE).getString("sendMode:"+(api==null?"":api.fingerprint),"queue");}
-    private String composerAction(){return MobileState.composerAction(currentState,currentThread,isSending(),composer.getText().toString(),sendMode());}
+    private String composerAction(){
+        String text=composer.getText().toString();
+        if(MobileState.isMissing(currentState,selectedThreadId)||tools.reading(composeKey()))return "none";
+        if(!isSending()&&!SlashCommands.action(text).isEmpty())return "slash";
+        if(currentThread==null||!selectedThreadId.equals(currentThread.optString("id")))return "none";
+        if(text.trim().isEmpty()&&tools.has(composeKey()))text="attachment";
+        return MobileState.composerAction(currentState,currentThread,isSending(),text,sendMode());
+    }
     private void chooseSendMode(){
         LinearLayout choices=vertical();choices.setPadding(dp(8),dp(8),dp(8),dp(8));choices.setBackground(rounded(surface(43,43,43),18));final PopupWindow[] menu={null};
         String[] modes={"queue","steer"},titles={"排队发送","立即插话"},details={"当前任务完成后，按顺序执行","将消息立即补充到正在执行的任务"};
-        for(int i=0;i<modes.length;i++){String mode=modes[i];LinearLayout row=vertical();row.setPadding(dp(12),dp(10),dp(12),dp(10));row.setBackground(rounded(mode.equals(sendMode())?surface(58,58,58):Color.TRANSPARENT,12));TextView title=text(titles[i]+(mode.equals(sendMode())?"  ✓":""),15,foreground);title.setTextIsSelectable(false);row.addView(title);TextView detail=text(details[i],12,muted);detail.setTextIsSelectable(false);row.addView(detail);choices.addView(row);row.setOnClickListener(v->{getPreferences(MODE_PRIVATE).edit().putString("sendMode:"+(api==null?"":api.fingerprint),mode).apply();menu[0].dismiss();setButtons(currentThread!=null&&currentThread.optBoolean("ready"));});}
+        for(int i=0;i<modes.length;i++){
+            String mode=modes[i];boolean supported=MobileState.supports(currentThread,mode);
+            LinearLayout row=vertical();row.setPadding(dp(12),dp(10),dp(12),dp(10));
+            row.setBackground(rounded(mode.equals(sendMode())&&supported?surface(58,58,58):Color.TRANSPARENT,12));
+            TextView title=text(titles[i]+(mode.equals(sendMode())&&supported?"  ✓":""),15,foreground);
+            title.setTextIsSelectable(false);row.addView(title);
+            TextView detail=text(supported?details[i]:"当前连接不支持",12,muted);
+            detail.setTextIsSelectable(false);row.addView(detail);choices.addView(row);
+            if(!supported){row.setEnabled(false);row.setAlpha(.55f);continue;}
+            row.setOnClickListener(v->{
+                menu[0].dismiss();
+                if(!MobileState.supports(currentThread,mode)){toast("连接状态已改变，请重新选择");return;}
+                getPreferences(MODE_PRIVATE).edit().putString("sendMode:"+(api==null?"":api.fingerprint),mode).apply();
+                setButtons(currentThread!=null&&currentThread.optBoolean("ready"));
+            });
+        }
         menu[0]=AnchoredMenu.show(this,sendModeChoice,choices,dp(290),false);
     }
     private final android.content.BroadcastReceiver updates = new android.content.BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
             if(PairingCoordinator.UPDATE.equals(intent.getAction())){refreshPairingUi();return;}
             if(SessionService.USAGE_UPDATE.equals(intent.getAction())){updateUsageIndicator();return;}
-            if(connectionGuideVisible)return;
+            if(connectionGuideVisible || switchingComputer)return;
             if (api == null || SessionService.latest == null || !api.fingerprint.equals(SessionService.latest.optString("computer"))) return;
             try {JSONObject saved=storage.load();if(saved!=null&&!isSending()&&api.fingerprint.equals(saved.optString("fingerprint"))&&!api.address.equals(saved.optString("address"))){api.cancel();api=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));generation++;}render(SessionService.latest); } catch (Exception error) { status.setText("同步显示失败：" + error.getMessage()); }
         }
@@ -178,33 +254,52 @@ public final class MainActivity extends Activity {
         palette=UiPalette.of(this);setTheme(palette.dark?R.style.AppTheme:R.style.AppThemeLight);
         super.onCreate(state);background=palette.background;foreground=palette.foreground;muted=palette.muted;accent=palette.accent;
         appUpdates=new AppUpdates(this,()->api);
-        getWindow().setStatusBarColor(background);getWindow().setNavigationBarColor(background);
-        getWindow().getDecorView().setSystemUiVisibility(palette.dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        storage = new SecureSession(this);
-        try {
-            JSONObject saved = storage.load();
-            if (saved != null) api = new RemoteApi(saved.getString("address"), saved.getString("fingerprint"), saved.getString("token"));
-        } catch (Exception e) { storage.clear(); }
-        selectedThreadId = getIntent().getStringExtra("threadId") == null ? (api == null ? "" : getPreferences(MODE_PRIVATE).getString("selected:" + api.fingerprint, "")) : getIntent().getStringExtra("threadId");
-        if (state != null) {
+        fullWindow(getWindow());
+        storage = new ComputerStore(this);
+        tools=new ComposerTools(this,worker,this::updateComposer,this::slashCommand);
+        try { loadComputer(storage.load()); }
+        catch (Exception e) { toast("暂时无法读取已保存的电脑，请检查手机密钥存储后重试"); }
+        String requested = notificationThread(getIntent());
+        selectedThreadId = requested == null || requested.isEmpty() ? getPreferences(MODE_PRIVATE).getString("selected:" + currentKey(), "") : requested;
+        boolean restorePage = state != null && !state.getBoolean("switchingComputer") && currentKey().equals(state.getString("computer"));
+        if (restorePage) {
             selectedThreadId = state.getString("selectedChat", selectedThreadId);
+            scanningForEt=state.getString("scanningForEt");
+            tools.restore(state);
             java.util.ArrayList<String> ids = state.getStringArrayList("draftIds"), values = state.getStringArrayList("draftValues");
             if(ids != null && values != null) for(int i=0;i<Math.min(ids.size(),values.size());i++)drafts.put(ids.get(i),values.get(i));
         }
-        if (api == null || state!=null&&state.getBoolean("connectionGuideVisible",false)&&!state.getBoolean("pairingInProgress",false)) connectionPage(); else chatPage();
+        if (api == null || restorePage && state.getBoolean("connectionGuideVisible",false)) connectionPage(); else chatPage();
+        if(restorePage&&api!=null&&!connectionGuideVisible&&state.getBoolean("settingsVisible"))settingsPage();
         if(state==null){showLaunchAnimation();appUpdates.launch();}
+    }
+    private void fullWindow(android.view.Window window) {
+        window.setStatusBarColor(background);
+        window.setNavigationBarColor(background);
+        window.getDecorView().setSystemUiVisibility(palette.dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        if(android.os.Build.VERSION.SDK_INT>=29){
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            window.setDecorFitsSystemWindows(false);
+            android.view.WindowManager.LayoutParams params=window.getAttributes();
+            params.layoutInDisplayCutoutMode=android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            window.setAttributes(params);
+        }
+        window.getDecorView().requestApplyInsets();
     }
     private int dp(int value) { return (int) (getResources().getDisplayMetrics().density * value + .5f); }
     private LinearLayout vertical() { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); return layout; }
     private TextView text(String value, int size, int color) {
-        TextView view = new TextView(this); view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setPadding(0, dp(7), 0, dp(7)); view.setTextIsSelectable(true); return view;
+        TextView view = new TextView(this); view.setTypeface(TranscriptFont.body()); view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setPadding(0, dp(7), 0, dp(7)); view.setTextIsSelectable(true); return view;
     }
     private void base(String title, String subtitle) {
         root = vertical(); root.setBackgroundColor(background); root.setPadding(dp(20), dp(14), dp(20), dp(10));
         root.setFocusableInTouchMode(true);root.requestFocus();
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime());
+                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime()|android.view.WindowInsets.Type.displayCutout());
                 view.setPadding(dp(20) + bars.left, dp(10) + bars.top, dp(20) + bars.right, dp(10) + bars.bottom);
             }
             return insets;
@@ -212,13 +307,13 @@ public final class MainActivity extends Activity {
         setContentView(root); root.addView(text(title, 26, foreground)); root.addView(text(subtitle, 12, muted));
     }
     private EditText field(String hint) {
-        EditText input = new EditText(this); input.setHint(hint); input.setTextColor(foreground); input.setHintTextColor(muted); input.setTextSize(15); input.setSingleLine(true);
+        EditText input = new EditText(this); input.setTypeface(TranscriptFont.body()); input.setHint(hint); input.setTextColor(foreground); input.setHintTextColor(muted); input.setTextSize(15); input.setSingleLine(true);
         input.setPadding(dp(10), dp(12), dp(10), dp(12)); input.setBackgroundColor(surface(38, 42, 45));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); params.topMargin = dp(8); input.setLayoutParams(params);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO); return input;
     }
     private Button button(String label) {
-        Button button = new Button(this); button.setText(label); button.setTextColor(background); button.setTextSize(14); button.setAllCaps(false);
+        Button button = new Button(this); button.setTypeface(TranscriptFont.body()); button.setText(label); button.setTextColor(background); button.setTextSize(14); button.setAllCaps(false);
         GradientDrawable shape = new GradientDrawable(); shape.setColor(accent); shape.setCornerRadius(dp(16)); button.setBackground(shape);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(46)); params.topMargin = dp(10); button.setLayoutParams(params); return button;
     }
@@ -233,63 +328,156 @@ public final class MainActivity extends Activity {
     private LinearLayout toolbar(String title, Runnable back) {
         LinearLayout bar = new LinearLayout(this); bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         Button close = icon("back", "返回", false); bar.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48))); close.setOnClickListener(v -> back.run());
-        TextView heading = text(title,20,foreground); heading.setTypeface(null,Typeface.BOLD); heading.setTextIsSelectable(false); bar.addView(heading,new LinearLayout.LayoutParams(0,dp(52),1)); return bar;
+        TextView heading = text(title,20,foreground); heading.setTypeface(TranscriptFont.body(),Typeface.BOLD); heading.setTextIsSelectable(false);
+        heading.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        heading.setAccessibilityHeading(true);heading.setMinHeight(dp(52));
+        heading.setMaxLines(2);heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        bar.addView(heading,new LinearLayout.LayoutParams(0,-2,1)); return bar;
     }
-    private java.util.function.Consumer<String> pairingInput;
+    private java.util.function.Consumer<String> pairingInput, etImportInput;
+    private String scanningForEt;
+    private static final int SCAN_NETWORK = 210;
+    private Button scanButton(String title) {
+        Button scan=button(title);
+        UiIcon icon=new UiIcon("scan",background);
+        icon.setBounds(0,0,dp(20),dp(20));
+        android.text.SpannableString label=new android.text.SpannableString("\uFFFC  "+title);
+        label.setSpan(new android.text.style.ImageSpan(icon,android.text.style.DynamicDrawableSpan.ALIGN_BOTTOM),0,1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        scan.setText(label);
+        scan.setGravity(android.view.Gravity.CENTER);
+        scan.setContentDescription(title);
+        return scan;
+    }
+    private void scanForComputer() {
+        if (connectionGuideVisible && !PairingCoordinator.busy())
+            startActivityForResult(new android.content.Intent(this,PairingScanActivity.class),204);
+    }
+    private void scanForNetwork(String target,boolean imageOnly) {
+        scanningForEt=target;
+        startActivityForResult(new android.content.Intent(this,PairingScanActivity.class)
+            .putExtra(PairingScanActivity.EXTRA_EASYTIER,true)
+            .putExtra(PairingScanActivity.EXTRA_IMAGE_ONLY,imageOnly),SCAN_NETWORK);
+    }
+    private String clipboardPairing() {
+        android.content.ClipboardManager manager=getSystemService(android.content.ClipboardManager.class);
+        android.content.ClipData clip=manager.getPrimaryClip();
+        if(clip==null||clip.getItemCount()==0||clip.getItemAt(0).getText()==null) {
+            toast("请先复制电脑端的完整配对信息");
+            return null;
+        }
+        return clip.getItemAt(0).getText().toString();
+    }
     private void connectionPage() {
+        if (isSending() || !commandChannels.isEmpty() || creatingChat) { toast("请等待当前提交完成"); return; }
+        if (composer != null && !selectedThreadId.isEmpty()) drafts.put(selectedThreadId,composer.getText().toString());
         connectionGuideVisible=true;
-        base("连接你的电脑", "扫码配对，从手机继续电脑上的工作");
+        draftEtSelected=false;
+        base(api == null ? "连接你的电脑" : "添加电脑", api == null ? "在电脑端生成二维码，用手机扫码连接。" : "已保存 " + computerLabel() + "，添加新电脑不会覆盖它。");
         ScrollView formScroll=new ScrollView(this);formScroll.setFillViewport(true);LinearLayout form=vertical();formScroll.addView(form);root.addView(formScroll,new LinearLayout.LayoutParams(-1,0,1));
         pairingProgressCard=vertical();pairingProgressCard.setPadding(dp(18),dp(14),dp(18),dp(18));pairingProgressCard.setBackground(rounded(surface(31,39,35),20));form.addView(pairingProgressCard);pairingProgressCard.setVisibility(View.GONE);
         pairingProgressText=text("正在完成配对…",15,accent);pairingProgressCard.addView(pairingProgressText);pairingSpinner=new ProgressBar(this);pairingProgressCard.addView(pairingSpinner,new LinearLayout.LayoutParams(dp(28),dp(28)));
         pairingContinue=button("继续配对");pairingProgressCard.addView(pairingContinue);pairingContinue.setOnClickListener(v->continuePendingPairing());
-        pairingRescan=button("重新扫码");pairingRescan.setBackground(rounded(surface(46,46,46),16));pairingRescan.setTextColor(foreground);pairingProgressCard.addView(pairingRescan);pairingRescan.setOnClickListener(v->{PairingCoordinator.discard(this);refreshPairingUi();startActivityForResult(new android.content.Intent(this,PairingScanActivity.class),204);});
-        LinearLayout guide=vertical();guide.setPadding(dp(18),dp(16),dp(18),dp(16));guide.setBackground(rounded(surface(28,28,28),22));
-        guide.addView(text("让工作接着进行",21,foreground));guide.addView(text("在电脑 Codex 中打开「手机连接」设置，启动连接服务并生成配对二维码。",14,muted));LinearLayout.LayoutParams guideSpace=new LinearLayout.LayoutParams(-1,-2);guideSpace.topMargin=dp(16);guideSpace.bottomMargin=dp(14);form.addView(guide,guideSpace);
+        pairingRescan=button("重新扫码");pairingRescan.setBackground(rounded(surface(46,46,46),16));pairingRescan.setTextColor(foreground);pairingProgressCard.addView(pairingRescan);pairingRescan.setOnClickListener(v->{PairingCoordinator.discard(this);refreshPairingUi();scanForComputer();});
         LinearLayout network=vertical();network.setPadding(dp(16),dp(8),dp(16),dp(12));network.setBackground(rounded(surface(28,28,28),20));network.addView(text("连接方式",12,muted));
         RadioGroup modes=new RadioGroup(this);modes.setOrientation(LinearLayout.HORIZONTAL);RadioButton lan=new RadioButton(this),et=new RadioButton(this);lan.setText("局域网直连");et.setText("EasyTier 网络");lan.setTextSize(14);et.setTextSize(14);lan.setTextColor(foreground);et.setTextColor(foreground);lan.setId(View.generateViewId());et.setId(View.generateViewId());modes.addView(lan,new LinearLayout.LayoutParams(0,dp(46),1));modes.addView(et,new LinearLayout.LayoutParams(0,dp(46),1));network.addView(modes);
-        TextView networkHint=text("",12,muted);network.addView(networkHint);Button easytier=button("设置 EasyTier 组网");easytier.setBackground(rounded(surface(46,46,46),14));easytier.setTextColor(foreground);network.addView(easytier);easytier.setOnClickListener(v->easyTierDialog());form.addView(network);
-        LinearLayout card=vertical();card.setPadding(dp(16),dp(12),dp(16),dp(16));card.setBackground(rounded(surface(28,28,28),22));LinearLayout.LayoutParams cardSpace=new LinearLayout.LayoutParams(-1,-2);cardSpace.topMargin=dp(14);form.addView(card,cardSpace);card.addView(text("添加电脑",16,foreground));
-        Button scan=button("扫码添加电脑");UiIcon scanIcon=new UiIcon("scan",background);scanIcon.setBounds(0,0,dp(20),dp(20));android.text.SpannableString scanLabel=new android.text.SpannableString("\uFFFC  扫码添加电脑");scanLabel.setSpan(new android.text.style.ImageSpan(scanIcon,android.text.style.DynamicDrawableSpan.ALIGN_BOTTOM),0,1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);scan.setText(scanLabel);scan.setGravity(android.view.Gravity.CENTER);scan.setContentDescription("扫码添加电脑");card.addView(scan);scan.setOnClickListener(v->startActivityForResult(new android.content.Intent(this,PairingScanActivity.class),204));
+        TextView networkHint=text("",12,muted);network.addView(networkHint);Button easytier=button("设置 EasyTier 组网");easytier.setBackground(rounded(surface(46,46,46),14));easytier.setTextColor(foreground);network.addView(easytier);easytier.setOnClickListener(v->easyTierDialog());
+        LinearLayout card=vertical();card.setPadding(dp(16),dp(12),dp(16),dp(16));card.setBackground(rounded(surface(28,28,28),22));LinearLayout.LayoutParams cardSpace=new LinearLayout.LayoutParams(-1,-2);cardSpace.bottomMargin=dp(14);form.addView(card,cardSpace);
+        Button scan=scanButton("扫码添加电脑");
+        card.addView(scan);
+        scan.setOnClickListener(v->scanForComputer());
         Button paste=button("粘贴配对信息");paste.setBackground(rounded(surface(46,46,46),16));paste.setTextColor(foreground);card.addView(paste);
         TextView manual=text("手动输入配对信息  ›",13,muted);manual.setTextIsSelectable(false);manual.setGravity(android.view.Gravity.CENTER);manual.setPadding(0,dp(16),0,dp(10));card.addView(manual);
         LinearLayout fields=vertical();fields.setVisibility(View.GONE);card.addView(fields);
         EditText address=field("电脑地址，例如 IP:9443"),fingerprint=field("电脑证书指纹"),code=field("配对码");
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);fingerprint.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);code.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         for(EditText input:new EditText[]{address,fingerprint,code}){input.setBackground(rounded(surface(42,42,42),14));fields.addView(input);}
-        TextView feedback=text("配对二维码只在手机本地识别。",12,muted);card.addView(feedback);
+        TextView feedback=text("扫描电脑端的配对码。首次加入 EasyTier 时，请选择「入网并配对」。",13,muted);
+        feedback.setTextIsSelectable(false);
+        card.addView(feedback);
+        Button saveNetwork=easyTierSecondary("查看并保存组网配置");
+        saveNetwork.setVisibility(View.GONE);
+        card.addView(saveNetwork);
+        form.addView(network);
         Button pair=button("配对并连接");pair.setVisibility(View.GONE);card.addView(pair);
-        manual.setOnClickListener(v->{boolean show=fields.getVisibility()!=View.VISIBLE;fields.setVisibility(show?View.VISIBLE:View.GONE);pair.setVisibility(show?View.VISIBLE:View.GONE);manual.setText(show?"收起手动填写  ⌃":"手动输入配对信息  ›");});
-        modes.setOnCheckedChangeListener((group,id)->{boolean direct=id==lan.getId();if(api==null)getPreferences(MODE_PRIVATE).edit().putString("networkMode",direct?"lan":"easytier").apply();easytier.setVisibility(direct||api!=null?View.GONE:View.VISIBLE);networkHint.setText(direct?"手机和电脑连接同一 Wi-Fi，即可直接配对。":"适合异地连接，先完成组网，再扫描电脑配对码。");});
-        modes.check("easytier".equals(getPreferences(MODE_PRIVATE).getString("networkMode","lan"))?et.getId():lan.getId());
-        pairingRefreshControls=()->{boolean idle=!PairingCoordinator.busy();scan.setEnabled(idle);paste.setEnabled(idle);pair.setEnabled(idle&&api==null);};
+        modes.setOnCheckedChangeListener((group,id)->{boolean direct=id==lan.getId();easytier.setVisibility(direct?View.GONE:View.VISIBLE);networkHint.setText(direct?"手机和电脑连接同一 Wi-Fi，即可直接配对。":"适合异地连接，先完成组网，再扫描电脑配对码。");});
+        modes.check(lan.getId());
+        pairingRefreshControls=()->{boolean idle=!PairingCoordinator.busy();scan.setEnabled(idle);paste.setEnabled(idle);pair.setEnabled(idle);saveNetwork.setEnabled(idle);};
         final PairingInfo[] scanned={null};
-        pairingInput=value->{try{PairingCoordinator.discard(this);PairingInfo info=PairingInfo.parse(value,System.currentTimeMillis());scanned[0]=info;address.setText(info.address);fingerprint.setText(info.fingerprint);code.setText(info.code);fields.setVisibility(View.VISIBLE);pair.setVisibility(View.VISIBLE);manual.setText("收起配对信息  ⌃");feedback.setText(info.easytier==null?"已读取配对信息，确认电脑地址后即可连接。":"已读取 EasyTier 入网与配对信息。点击下方确认导入，网络密钥不显示。");pair.setText(info.easytier==null?"配对并连接":"加入 EasyTier 并配对");if(api==null&&!"existing".equals(info.networkMode))modes.check(info.easytier==null?lan.getId():et.getId());}catch(Exception e){scanned[0]=null;code.setText("");pair.setVisibility(View.GONE);feedback.setText(e.getMessage());}};
-        paste.setOnClickListener(v->{android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);if(clipboard.getPrimaryClip()==null){feedback.setText("请先复制电脑端的完整配对信息");return;}pairingInput.accept(clipboard.getPrimaryClip().getItemAt(0).coerceToText(this).toString());});
+        saveNetwork.setOnClickListener(v->{
+            PairingInfo info=scanned[0];
+            if(info==null || !info.fingerprint.equals(currentKey()))return;
+            easyTierDialog(currentKey(),info,ignored->leaveConnectionGuide());
+        });
+        pairingInput=value->{
+            try {
+                PairingInfo info=PairingInfo.parse(value,System.currentTimeMillis());
+                PairingCoordinator.discard(this);
+                refreshPairingUi();
+                scanned[0]=info;
+                address.setText(info.address);
+                fingerprint.setText(info.fingerprint);
+                code.setText(info.code);
+                fields.setVisibility(View.GONE);
+                manual.setText("查看配对信息  ›");
+                pair.setVisibility(View.VISIBLE);
+                boolean linked=info.easytier!=null && info.fingerprint.equals(currentKey());
+                saveNetwork.setVisibility(linked?View.VISIBLE:View.GONE);
+                if(linked)saveNetwork.setText("查看并保存到「"+computerLabel()+"」");
+                network.setVisibility(info.easytier==null?View.VISIBLE:View.GONE);
+                feedback.setTextColor(foreground);
+                feedback.setText(PairingPreview.describe(info)+(linked?"\n已配对这台电脑，可只保存配置，不重新配对。":""));
+                pair.setText(info.easytier==null?"配对并连接":linked?"重新入网并配对":"加入 EasyTier 并配对");
+                modes.check("lan".equals(info.networkMode)?lan.getId():et.getId());
+                formScroll.post(()->formScroll.scrollTo(0,0));
+            }catch(Exception e){
+                scanned[0]=null;
+                address.setText("");fingerprint.setText("");code.setText("");
+                pair.setVisibility(View.GONE);saveNetwork.setVisibility(View.GONE);
+                network.setVisibility(View.VISIBLE);
+                fields.setVisibility(View.GONE);manual.setText("手动输入配对信息  ›");
+                feedback.setTextColor(foreground);feedback.setText(error(e));
+            }
+        };
+        manual.setOnClickListener(v->{
+            boolean show=fields.getVisibility()!=View.VISIBLE;
+            fields.setVisibility(show?View.VISIBLE:View.GONE);
+            pair.setVisibility(show||scanned[0]!=null?View.VISIBLE:View.GONE);
+            manual.setText(show?"收起配对信息  ⌃":scanned[0]==null?"手动输入配对信息  ›":"查看配对信息  ›");
+        });
+        paste.setOnClickListener(v->{String value=clipboardPairing();if(value!=null)pairingInput.accept(value);});
         View.OnClickListener pairAction=v->{try{
             RemoteApi candidate=new RemoteApi(MobileState.connectionAddress(address.getText().toString()),fingerprint.getText().toString(),null);String pairCode=code.getText().toString().trim();if(pairCode.isEmpty())throw new Exception("请输入配对码");pair.setEnabled(false);scan.setEnabled(false);paste.setEnabled(false);feedback.setText("正在验证电脑并配对…");
             java.util.function.Consumer<String> failed=message->{if(isDestroyed())return;pair.setEnabled(true);scan.setEnabled(true);paste.setEnabled(true);feedback.setText("连接失败："+message);};
-            Runnable sendPair=()->worker.execute(()->{try{JSONObject result=candidate.call("POST","/v1/pair",new JSONObject().put("code",pairCode).put("name",android.os.Build.MODEL),null);candidate.token=result.getString("token");storage.save(new JSONObject().put("address",candidate.address).put("fingerprint",candidate.fingerprint).put("token",candidate.token));runOnUiThread(()->{if(isDestroyed())return;pairingInput=null;scanned[0]=null;api=candidate;selectedThreadId="";currentState=null;code.setText("");chatPage();if(visible)beginPolling();});}catch(Exception e){runOnUiThread(()->failed.accept(error(e)));}});
             PairingInfo info=scanned[0];
+            if(info!=null && info.expiresAt<=System.currentTimeMillis()){failed.accept("配对码已过期，请在电脑端重新生成");return;}
             if(info!=null&&info.easytier!=null){
                 if(!candidate.address.equals(info.address)||!candidate.fingerprint.equals(info.fingerprint)||!pairCode.equals(info.code)){failed.accept("配对信息已修改，请重新扫码确认");return;}
                 feedback.setText("请确认导入 EasyTier 组网配置…");
-                new AlertDialog.Builder(this).setTitle("加入 EasyTier 网络？").setMessage("网络："+info.easytier.getString("name")+"\n手机虚拟地址："+(info.easytier.optBoolean("dhcp")?"自动分配（DHCP）":info.easytier.getString("cidr"))+"\n\n将导入二维码中的网络参数并启动本 App 的 VPN，再验证电脑证书和配对。已有组网配置将被替换。")
-                    .setNegativeButton("取消",(d,w)->failed.accept("已取消导入"))
-                    .setPositiveButton("确认加入并配对",(d,w)->joinPairingNetwork(info,sendPair,failed))
-                    .setOnCancelListener(d->failed.accept("已取消导入")).show();
+                boolean[] confirmed={false};
+                new AppSheet(this,"加入 EasyTier 网络？","network")
+                    .message("网络："+info.easytier.getString("name")+"\n手机虚拟地址："+(info.easytier.optBoolean("dhcp")?"自动分配（DHCP）":info.easytier.getString("cidr")))
+                    .message("导入二维码中的网络配置并启动本应用的 VPN，随后验证电脑证书并配对。配置仅用于这台电脑。")
+                    .validate("加入并配对",()->{confirmed[0]=true;joinPairingNetwork(info,failed);return true;})
+                    .cancel("取消").onDismiss(()->{if(!confirmed[0])failed.accept("已取消导入");}).show();
             }else {
-                if(info!=null&&"lan".equals(info.networkMode)){getPreferences(MODE_PRIVATE).edit().putString("networkMode","lan").apply();if(EasyTierVpnService.running)EasyTierVpnService.disconnect(this);}
-                sendPair.run();
+                String mode = modes.getCheckedRadioButtonId()==et.getId()?"easytier":"lan";
+                PairingCoordinator.direct(this,candidate,pairCode,mode,"easytier".equals(mode)&&draftEtSelected);
             }
-        }catch(Exception e){pair.setEnabled(api==null);scan.setEnabled(true);paste.setEnabled(true);feedback.setText(error(e));}};
-        pair.setOnClickListener(v->{if(api==null)pairAction.onClick(v);});
+        }catch(Exception e){pair.setEnabled(true);scan.setEnabled(true);paste.setEnabled(true);feedback.setText(error(e));}};
+        pair.setOnClickListener(pairAction);
         TextView footer=text("连接后可继续对话、查看进度和处理审批。",12,muted);footer.setGravity(android.view.Gravity.CENTER);footer.setPadding(0,dp(18),0,dp(10));form.addView(footer);
         refreshPairingUi();
-        if(api!=null){pair.setEnabled(false);footer.setText("正在预览连接引导，当前配对保持不变。");Button back=button("返回当前对话");back.setBackground(rounded(surface(42,42,42),16));back.setTextColor(foreground);form.addView(back);back.setOnClickListener(v->leaveConnectionGuide());}
+        if(api!=null){footer.setText("可以随时从「电脑」切换已配对设备。");Button back=button("返回当前对话");back.setBackground(rounded(surface(42,42,42),16));back.setTextColor(foreground);form.addView(back);back.setOnClickListener(v->leaveConnectionGuide());}
     }
-    private void leaveConnectionGuide(){connectionGuideVisible=false;pairingInput=null;chatPage();try{if(SessionService.latest!=null)render(SessionService.latest);}catch(Exception ignored){}beginPolling();}
-    private void joinPairingNetwork(PairingInfo info,Runnable paired,java.util.function.Consumer<String> failed){
+    private void leaveConnectionGuide(){
+        if(PairingCoordinator.busy()){toast("配对正在进行，请稍候");return;}
+        PairingCoordinator.discard(this);
+        connectionGuideVisible=false;
+        pairingInput=null;
+        chatPage();
+        beginPolling();
+    }
+    private void joinPairingNetwork(PairingInfo info,java.util.function.Consumer<String> failed){
         try{PairingCoordinator.prepare(this,info);continuePendingPairing();}catch(Exception error){failed.accept(error(error));}
     }
     private void continuePendingPairing(){
@@ -297,12 +485,21 @@ public final class MainActivity extends Activity {
         catch(Exception error){toast(error(error));}
     }
     private void refreshPairingUi(){
-        if(!connectionGuideVisible||api!=null)return;
+        if(!connectionGuideVisible || switchingComputer)return;
         try{
             JSONObject saved=storage.load();
-            if(saved!=null){api=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));selectedThreadId="";currentState=null;pairingInput=null;chatPage();if(visible)beginPolling();return;}
+            if (pairingChanged(saved)) { reopenComputer(); return; }
             JSONObject pending=PairingCoordinator.pending(this);if(pairingProgressCard==null)return;
-            pairingProgressCard.setVisibility(pending==null?View.GONE:View.VISIBLE);boolean busy=PairingCoordinator.busy();
+            boolean busy=PairingCoordinator.busy();
+            boolean show=busy || pending!=null || PairingCoordinator.failed();
+            pairingProgressCard.setVisibility(show?View.VISIBLE:View.GONE);
+            if(pending==null && show){
+                pairingProgressText.setText(PairingCoordinator.message());
+                pairingProgressText.setTextColor(PairingCoordinator.failed()?surface(241,175,157):accent);
+                pairingSpinner.setVisibility(busy?View.VISIBLE:View.GONE);
+                pairingContinue.setVisibility(View.GONE);
+                pairingRescan.setVisibility(busy?View.GONE:View.VISIBLE);
+            }
             if(pending!=null){boolean uncertain="submitting".equals(pending.optString("phase"));String message=PairingCoordinator.message();pairingProgressText.setText(message.isEmpty()?(uncertain?"上次配对结果未确认，请重新扫码":"入网流程尚未完成，点击继续配对"):message);pairingProgressText.setTextColor(PairingCoordinator.failed()?surface(241,175,157):accent);pairingSpinner.setVisibility(busy?View.VISIBLE:View.GONE);pairingContinue.setVisibility(!busy&&!uncertain?View.VISIBLE:View.GONE);pairingRescan.setVisibility(busy?View.GONE:View.VISIBLE);}
             if(pairingRefreshControls!=null)pairingRefreshControls.run();
         }catch(Exception error){toast("无法恢复配对流程，请重新扫码");}
@@ -314,7 +511,7 @@ public final class MainActivity extends Activity {
         current.play(()->{if(current.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)current.getParent()).removeView(current);if(launchAnimation==current)launchAnimation=null;});
     }
     @Override public void onBackPressed(){if(connectionGuideVisible&&api!=null){leaveConnectionGuide();return;}super.onBackPressed();}
-    private String networkModeLabel(){String mode=getPreferences(MODE_PRIVATE).getString("networkMode","");return "lan".equals(mode)?"局域网直连  ›":"easytier".equals(mode)?"EasyTier 网络  ›":"连接方式  ›";}
+    private String networkModeLabel(){return "lan".equals(modeForComputer)?"局域网直连":"EasyTier 网络";}
     private void connectionModeDialog(){connectionModeDialog(status!=null&&status.isAttachedToWindow()?status:root);}
     private java.util.function.Consumer<Boolean> switchVpnPermission;
     private void connectionModeDialog(View anchor){
@@ -323,121 +520,314 @@ public final class MainActivity extends Activity {
         try{
             JSONObject saved=storage.load(),profiles=saved.optJSONObject("addresses");if(profiles==null)profiles=new JSONObject();final JSONObject addresses=profiles;
             JSONObject advertised=currentState==null?null:currentState.optJSONObject("connectionAddresses");final JSONObject hints=advertised==null?new JSONObject():advertised;
-            String previous=getPreferences(MODE_PRIVATE).getString("networkMode","lan");
+            String previous=modeForComputer;
             LinearLayout card=vertical();card.setPadding(dp(10),dp(8),dp(10),dp(8));card.setBackground(rounded(surface(40,40,40),22));
-            TextView title=text("连接方式",12,muted);title.setPadding(dp(10),dp(4),dp(10),dp(6));card.addView(title);
+            TextView title=text(computerLabel()+" · 连接方式",12,muted);title.setPadding(dp(10),dp(4),dp(10),dp(6));card.addView(title);
             final PopupWindow[] menu={null};final boolean[] busy={false},startedEt={false};Runnable cleanup=()->{if(startedEt[0]&&api==original&&"lan".equals(previous)){EasyTierVpnService.disconnect(this);startedEt[0]=false;}};TextView feedback=text("",12,muted);feedback.setPadding(dp(10),dp(4),dp(10),dp(6));feedback.setVisibility(View.GONE);
             for(String mode:new String[]{"lan","easytier"}){
                 boolean direct="lan".equals(mode);TextView row=text((direct?"局域网直连":"EasyTier 网络")+(previous.equals(mode)?"    ✓":""),15,foreground);row.setTextIsSelectable(false);row.setPadding(dp(12),dp(12),dp(12),dp(12));row.setBackground(rounded(previous.equals(mode)?surface(52,52,52):Color.TRANSPARENT,12));card.addView(row,new LinearLayout.LayoutParams(-1,dp(48)));
                 row.setOnClickListener(v->{if(busy[0])return;
-                    String address=addresses.optString(mode,hints.optString(direct?"lan":"primary",previous.equals(mode)?original.address:""));
-                    if(address.isEmpty()){toast("请先在设置 → 连接方式中配置电脑地址");return;}
+                    String address=addresses.optString(mode,previous.equals(mode)?original.address:direct?hints.optString("lan"):"");
+                    if(previous.equals(mode)||address.isEmpty()){menu[0].dismiss();connectionSettingsDialog(mode);return;}
                     final RemoteApi candidate;try{candidate=new RemoteApi(MobileState.connectionAddress(address),original.fingerprint,original.token);}catch(Exception e){toast("请在设置中检查电脑地址");return;}
                     busy[0]=true;feedback.setVisibility(View.VISIBLE);feedback.setText("正在验证连接…");AnchoredMenu.resize(this,anchor,card,menu[0]);
                     Runnable verify=()->{
-                        if(!direct&&!EasyTierVpnService.running){try{startedEt[0]=true;startForegroundService(new android.content.Intent(this,EasyTierVpnService.class));}catch(Exception e){busy[0]=false;feedback.setText("无法启动组网，请在设置中检查 EasyTier");return;}}
+                        if(!direct&&!EasyTierVpnService.running){try{if(storage.et(original.fingerprint)!=null&&!otherVpnInUse()){startedEt[0]=true;EasyTierVpnService.start(this,original.fingerprint);}}catch(Exception e){busy[0]=false;feedback.setText("无法启动组网，请在设置中检查 EasyTier");return;}}
                         worker.execute(()->{try{
-                            if(!direct){long until=android.os.SystemClock.uptimeMillis()+20000;while(!(EasyTierVpnService.running&&EasyTierVpnService.state.startsWith("虚拟接口"))&&android.os.SystemClock.uptimeMillis()<until)Thread.sleep(200);if(!(EasyTierVpnService.running&&EasyTierVpnService.state.startsWith("虚拟接口")))throw new Exception("EasyTier 未就绪，请在设置中检查组网");}
+                            if(startedEt[0]){long until=android.os.SystemClock.uptimeMillis()+20000;while(!(EasyTierVpnService.running&&EasyTierVpnService.state.startsWith("虚拟接口"))&&android.os.SystemClock.uptimeMillis()<until)Thread.sleep(200);if(!(EasyTierVpnService.running&&EasyTierVpnService.state.startsWith("虚拟接口")))throw new Exception("EasyTier 未就绪，请在设置中检查组网");}
                             JSONObject verified=candidate.call("GET","/v1/state",null,null);
                             runOnUiThread(()->{if(isDestroyed()||api!=original||generation!=epoch||!menu[0].isShowing())return;try{
-                                JSONObject connection=storage.load();if(connection==null)throw new Exception("配对信息已清除");addresses.put(previous,original.address).put(mode,candidate.address);connection.put("address",candidate.address).put("addresses",addresses);storage.save(ConnectionHistory.remember(connection,candidate.address,mode));
-                                if(direct)EasyTierVpnService.disconnect(this);original.cancel();api=candidate;generation++;getPreferences(MODE_PRIVATE).edit().putString("networkMode",mode).apply();verified.put("online",true);render(verified);
-                                android.content.Intent intent=new android.content.Intent(this,SessionService.class).setAction("switch-address").putExtra("networkMode",mode);if(!selectedThreadId.isEmpty())intent.putExtra("threadId",selectedThreadId);startForegroundService(intent);menu[0].dismiss();
+                                applyAddress(original,candidate,mode,verified);
+                                menu[0].dismiss();
                             }catch(Exception e){busy[0]=false;feedback.setText("切换未确认，请重试");}});
                         }catch(Exception e){runOnUiThread(()->{cleanup.run();if(menu[0].isShowing()){busy[0]=false;feedback.setText("连接未确认，请在设置中检查网络和地址");}});}});
                     };
-                    if(!direct&&!EasyTierVpnService.running){try{if(new SecureSession(this,"easytier").load()==null){busy[0]=false;feedback.setText("请先在设置 → EasyTier 组网中保存配置");return;}android.content.Intent permission=android.net.VpnService.prepare(this);if(permission!=null){switchVpnPermission=allowed->{if(allowed&&menu[0].isShowing())verify.run();else{busy[0]=false;feedback.setText("未授予 VPN 权限");}};startActivityForResult(permission,202);return;}}catch(Exception e){busy[0]=false;feedback.setText("无法读取组网配置，请在设置中检查");return;}}
+                    if(!direct&&!EasyTierVpnService.running){try{if(storage.et(original.fingerprint)==null||otherVpnInUse()){verify.run();return;}android.content.Intent permission=android.net.VpnService.prepare(this);if(permission!=null){switchVpnPermission=allowed->{if(allowed&&menu[0].isShowing())verify.run();else{busy[0]=false;feedback.setText("未授予 VPN 权限");}};startActivityForResult(permission,202);return;}}catch(Exception e){busy[0]=false;feedback.setText("无法读取组网配置，请在设置中检查");return;}}
                     verify.run();
                 });
             }
-            card.addView(feedback);menu[0]=AnchoredMenu.show(this,anchor,card,dp(240),false);menu[0].setOnDismissListener(()->{switchVpnPermission=null;cleanup.run();});
+            TextView change=text("切换或添加电脑  ›",15,accent);
+            change.setTextIsSelectable(false); change.setPadding(dp(12),dp(10),dp(10),dp(10));
+            change.setOnClickListener(v->{if(!busy[0]){ menu[0].dismiss(); computersDialog(); }});
+            card.addView(change);
+            card.addView(feedback);menu[0]=AnchoredMenu.show(this,anchor,card,dp(260),false);menu[0].setOnDismissListener(()->{switchVpnPermission=null;cleanup.run();});
         }catch(Exception e){toast("无法读取连接方式");}
     }
-    private void connectionSettingsDialog(View anchor) {
-        if(api==null){connectionPage();return;}if(isSending()){toast("请等待当前提交完成");return;}
-        try {
-            RemoteApi original=api;int epoch=generation;JSONObject saved=storage.load();JSONObject addresses=saved==null?null:saved.optJSONObject("addresses");if(addresses==null)addresses=new JSONObject();final JSONObject profiles=addresses;
-            JSONObject advertised=currentState==null?null:currentState.optJSONObject("connectionAddresses");final JSONObject hints=advertised==null?new JSONObject():advertised;
-            final PopupWindow[] connectionMenu={null};final LinearLayout[] connectionCard={null};LinearLayout form=vertical();form.setPadding(dp(20),0,dp(20),dp(12));RadioGroup modes=new RadioGroup(this);RadioButton lan=new RadioButton(this),et=new RadioButton(this);lan.setId(View.generateViewId());et.setId(View.generateViewId());lan.setText("局域网直连 · 同一 Wi-Fi");et.setText("EasyTier · 异地组网");lan.setTextColor(foreground);et.setTextColor(foreground);modes.addView(lan);modes.addView(et);form.addView(modes);
-            TextView hint=text("",13,muted);form.addView(hint);EditText address=field("电脑 IP:9443");address.setBackground(rounded(surface(46,46,46),14));address.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);form.addView(address);
-            java.util.List<String> remembered=ConnectionHistory.addresses(saved);if(!remembered.isEmpty()){TextView history=text("历史局域网地址  ⌄",13,accent);history.setPadding(dp(10),dp(12),0,dp(8));history.setTextIsSelectable(false);form.addView(history);history.setOnClickListener(view->{LinearLayout choices=vertical();choices.setPadding(dp(8),dp(8),dp(8),dp(8));choices.setBackground(rounded(surface(40,40,40),18));final PopupWindow[] popup={null};for(String rememberedAddress:remembered){TextView row=text(rememberedAddress.replace("https://",""),14,foreground);row.setPadding(dp(12),dp(12),dp(12),dp(12));choices.addView(row);row.setOnClickListener(v->{modes.check(lan.getId());address.setText(rememberedAddress);popup[0].dismiss();});}popup[0]=AnchoredMenu.below(this,history,choices,dp(280));});}
-            Button etSettings=button("配置 / 连接 EasyTier");form.addView(etSettings);etSettings.setOnClickListener(v->easyTierDialog());
-            modes.setOnCheckedChangeListener((group,id)->{boolean direct=id==lan.getId();String key=direct?"lan":"easytier";address.setText(profiles.optString(key,hints.optString(direct?"lan":"primary",direct?"":original.address)));etSettings.setVisibility(direct?View.GONE:View.VISIBLE);hint.setText(direct?"填写电脑的局域网 IPv4。电脑插件需绑定此地址，或开启额外局域网直连。":"先连接 EasyTier，再填写电脑虚拟 IP。切换地址仍会校验同一电脑证书及授权。");if(connectionMenu[0]!=null)form.post(()->AnchoredMenu.resize(this,anchor,connectionCard[0],connectionMenu[0]));});
-            modes.check("easytier".equals(getPreferences(MODE_PRIVATE).getString("networkMode",""))?et.getId():lan.getId());
-            TextView feedback=text("验证成功后才会保存，不需要重新配对同一台电脑。",12,muted);form.addView(feedback);ScrollView body=new ScrollView(this);body.addView(form);
-            LinearLayout card=vertical();card.setPadding(dp(8),dp(8),dp(8),dp(12));card.setBackground(rounded(surface(35,35,35),24));card.addView(text("连接方式",16,foreground));card.addView(body,new LinearLayout.LayoutParams(-1,-2));Button verify=button("验证并切换");card.addView(verify);PopupWindow dialog=AnchoredMenu.show(this,anchor,card,dp(350),true);connectionMenu[0]=dialog;connectionCard[0]=card;
-            verify.setOnClickListener(v->{
-                final String mode=modes.getCheckedRadioButtonId()==lan.getId()?"lan":"easytier";
-                final RemoteApi candidate;try{candidate=new RemoteApi(MobileState.connectionAddress(address.getText().toString()),original.fingerprint,original.token);}catch(Exception e){feedback.setText(error(e));return;}
-                verify.setEnabled(false);feedback.setText("正在验证电脑身份和连接…");
-                worker.execute(()->{try{JSONObject verified=candidate.call("GET","/v1/state",null,null);runOnUiThread(()->{
-                    if(isDestroyed()||api!=original||epoch!=generation||!dialog.isShowing())return;
-                    try{JSONObject connection=storage.load();if(connection==null)throw new Exception("配对信息已清除");String previous=getPreferences(MODE_PRIVATE).getString("networkMode","");if(!previous.isEmpty())profiles.put(previous,original.address);profiles.put(mode,candidate.address);connection.put("address",candidate.address).put("addresses",profiles);storage.save(ConnectionHistory.remember(connection,candidate.address,mode));
-                        if("lan".equals(mode))EasyTierVpnService.disconnect(this);
-                        original.cancel();api=candidate;generation++;getPreferences(MODE_PRIVATE).edit().putString("networkMode",mode).apply();verified.put("online",true);render(verified);
-                        android.content.Intent intent=new android.content.Intent(this,SessionService.class).setAction("switch-address").putExtra("networkMode",mode);if(!selectedThreadId.isEmpty())intent.putExtra("threadId",selectedThreadId);startForegroundService(intent);dialog.dismiss();toast("连接方式已切换");
-                    }catch(Exception e){feedback.setText(error(e));verify.setEnabled(true);}
-                });}catch(Exception e){runOnUiThread(()->{if(dialog.isShowing()){feedback.setText("连接未确认："+error(e));verify.setEnabled(true);}});}});
-            });
+    private void applyAddress(RemoteApi original, RemoteApi candidate, String mode, JSONObject verified) throws Exception {
+        if (!storage.changeAddress(original.fingerprint,original.address,candidate.address,mode))
+            throw new Exception("电脑或网络已切换，请刷新后重试");
+        original.cancel();
+        api=candidate;
+        generation++;
+        modeForComputer=mode;
+        verified.put("computer",api.fingerprint).put("online",true);
+        try{
+            render(verified);
+            android.content.Intent intent=new android.content.Intent(this,SessionService.class).setAction("switch-address")
+                .putExtra("computer",original.fingerprint).putExtra("networkMode",mode);
+            if(!selectedThreadId.isEmpty())intent.putExtra("threadId",selectedThreadId);
+            startForegroundService(intent);
+        }catch(Exception e){toast("连接已保存，请重新同步以刷新会话");}
+    }
+    private void connectionSettingsDialog(String initialMode){
+        if(api==null){connectionPage();return;}
+        if(deviceActionsBlocked())return;
+        try{
+            RemoteApi original=api;
+            JSONObject saved=storage.load();
+            JSONObject advertised=currentState==null?null:currentState.optJSONObject("connectionAddresses");
+            ConnectionDraft draft=new ConnectionDraft(saved,advertised,modeForComputer,original.address);
+            new ConnectionEditor(this,computerLabel(),draft,ConnectionHistory.addresses(saved),initialMode,
+                callback->{if(api==original)easyTierDialog(currentKey(),null,callback);else toast("电脑已切换，请重新打开连接方式");},
+                (editor,mode,address)->verifyAddress(editor,original,mode,address));
         }catch(Exception e){toast("无法读取连接配置："+error(e));}
+    }
+    private void verifyAddress(ConnectionEditor editor,RemoteApi original,String mode,String address)throws Exception{
+        if(api!=original||switchingComputer){editor.failure("电脑已切换，请重新打开连接方式");return;}
+        RemoteApi candidate=new RemoteApi(address,original.fingerprint,original.token);
+        int epoch=generation;
+        editor.onCancel(candidate::cancel);
+        worker.execute(()->{
+            try{
+                JSONObject verified=candidate.call("GET","/v1/state",null,null);
+                runOnUiThread(()->{
+                    if(!editor.showing())return;
+                    if(api!=original||generation!=epoch||switchingComputer){
+                        editor.failure("连接状态已变化，请重新验证");return;
+                    }
+                    try{
+                        applyAddress(original,candidate,mode,verified);
+                        editor.complete();
+                    }catch(Exception e){editor.failure(error(e));}
+                });
+            }catch(Exception e){
+                runOnUiThread(()->editor.failure("连接未确认，请检查"+
+                    ("lan".equals(mode)?"局域网和电脑地址":"EasyTier 组网和电脑虚拟地址")));
+            }
+        });
     }
     private void chatPage() {
         connectionGuideVisible=false;
         currentThread = null;
         base("", ""); root.removeAllViews();
-        LinearLayout header = new LinearLayout(this); header.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        Button menu = icon("menu","会话列表",false); header.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48))); menu.setOnClickListener(v -> chooseChat());
-        LinearLayout heading = vertical(); selectChat = new Button(this); selectChat.setText("Codex"); selectChat.setTextColor(foreground); selectChat.setTextSize(18); selectChat.setAllCaps(false); selectChat.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL); selectChat.setBackgroundColor(Color.TRANSPARENT); selectChat.setPadding(dp(4),0,0,0); selectChat.setSingleLine(true); selectChat.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        heading.addView(selectChat,new LinearLayout.LayoutParams(-1,dp(31))); selectChat.setOnClickListener(v -> chooseChat());
-        LinearLayout statusLine=new LinearLayout(this);statusLine.setGravity(android.view.Gravity.CENTER_VERTICAL);statusLine.setPadding(dp(4),0,0,0);
-        View dot=new View(this);connectionDot=new android.graphics.drawable.GradientDrawable();connectionDot.setShape(android.graphics.drawable.GradientDrawable.OVAL);connectionDot.setColor(surface(255,159,10));dot.setBackground(connectionDot);LinearLayout.LayoutParams dotSpace=new LinearLayout.LayoutParams(dp(6),dp(6));dotSpace.rightMargin=dp(6);statusLine.addView(dot,dotSpace);
-        status = text("正在连接电脑…",11,muted); status.setTextIsSelectable(false); status.setSingleLine(true);statusLine.addView(status);heading.addView(statusLine);
-        status.setContentDescription("切换连接方式");status.setOnClickListener(v->connectionModeDialog(v));
-        statusLine.setOnClickListener(v->connectionModeDialog(status));
-        header.addView(heading,new LinearLayout.LayoutParams(0,dp(56),1));usageRings=new UsageRingsView(this);header.addView(usageRings,new LinearLayout.LayoutParams(dp(48),dp(48)));usageRings.setOnClickListener(v->usageDialog());updateUsageIndicator();root.addView(header);
+        conversation=new ConversationViews(this,chatFiles);
+        root.setPadding(dp(10),dp(4),dp(10),dp(9));
+        root.setOnApplyWindowInsetsListener((view,insets)->{
+            if(android.os.Build.VERSION.SDK_INT>=30){
+                android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.ime()|android.view.WindowInsets.Type.displayCutout());
+                int margin=dp(10)+Math.max(0,(getResources().getDisplayMetrics().widthPixels-bars.left-bars.right-dp(790))/2);
+                view.setPadding(margin+bars.left,dp(3)+bars.top,margin+bars.right,dp(9)+bars.bottom);
+            }
+            return insets;
+        });
+        LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        Button menu=icon("panel","会话列表",false);menu.setOnClickListener(v->chooseChat());
+        header.addView(menu,new LinearLayout.LayoutParams(dp(46),dp(46)));
+        LinearLayout heading=vertical();heading.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        selectChat=new Button(this);selectChat.setText("Codex");selectChat.setTextColor(foreground);
+        selectChat.setTextSize(17);selectChat.setLetterSpacing(0);selectChat.setAllCaps(false);
+        selectChat.setTypeface(TranscriptFont.body(),Typeface.BOLD);
+        selectChat.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
+        selectChat.setBackground(null);selectChat.setPadding(dp(5),0,0,0);selectChat.setSingleLine(true);
+        selectChat.setEllipsize(android.text.TextUtils.TruncateAt.END);selectChat.setIncludeFontPadding(false);
+        selectChat.setOnClickListener(v->chooseChat());heading.addView(selectChat,new LinearLayout.LayoutParams(-1,dp(27)));
+        LinearLayout statusLine=new LinearLayout(this);statusLine.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        statusLine.setPadding(dp(6),0,0,0);
+        View dot=new View(this);connectionDot=new GradientDrawable();connectionDot.setShape(GradientDrawable.OVAL);
+        connectionDot.setColor(0xffff9f0a);dot.setBackground(connectionDot);
+        LinearLayout.LayoutParams dotSpace=new LinearLayout.LayoutParams(dp(6),dp(6));dotSpace.rightMargin=dp(6);statusLine.addView(dot,dotSpace);
+        status=text("正在连接电脑…",12,muted);status.setTextIsSelectable(false);status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);status.setPadding(0,0,0,0);
+        statusLine.addView(status,new LinearLayout.LayoutParams(0,-2,1));
+        heading.addView(statusLine,new LinearLayout.LayoutParams(-1,dp(21)));
+        statusLine.setContentDescription("切换连接方式");statusLine.setOnClickListener(v->connectionModeDialog(status));
+        header.addView(heading,new LinearLayout.LayoutParams(0,dp(56),1));
+        usageRings=new UsageRingsView(this);header.addView(usageRings,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        usageRings.setOnClickListener(v->usageDialog());updateUsageIndicator();
+        Button more=icon("more","会话选项",false);more.setOnClickListener(this::conversationMenu);
+        header.addView(more,new LinearLayout.LayoutParams(dp(46),dp(46)));root.addView(header);
         renderRevision++;deferredRows=null;displayedChat="";listScrolling=false;
-        scroll=new TranscriptListView(this);scroll.setItemsCanFocus(true);scroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);scroll.onViewportSettled=this::updateLatestJump;scroll.setDivider(null);scroll.setDividerHeight(0);scroll.setCacheColorHint(Color.TRANSPARENT);scroll.setSelector(android.R.color.transparent);scroll.setClipToPadding(false);scroll.setPadding(0,dp(20),0,dp(20));scroll.setVerticalScrollBarEnabled(false);
+        scroll=new TranscriptListView(this);scroll.setItemsCanFocus(true);scroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);scroll.onViewportSettled=this::updateLatestJump;scroll.setDivider(null);scroll.setDividerHeight(0);scroll.setCacheColorHint(Color.TRANSPARENT);scroll.setSelector(android.R.color.transparent);scroll.setClipToPadding(false);scroll.setPadding(dp(9),dp(6),dp(9),dp(14));scroll.setVerticalScrollBarEnabled(false);
         chatAdapter=new ChatAdapter();scroll.setAdapter(chatAdapter);
-        LinearLayout historyArea=new LinearLayout(this);FrameLayout transcript=new FrameLayout(this);transcript.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
-        latestJump=text("↓ 回到最新",12,foreground);latestJump.setTextIsSelectable(false);latestJump.setGravity(android.view.Gravity.CENTER);latestJump.setPadding(dp(14),0,dp(14),0);latestJump.setBackground(rounded(surface(49,49,49),22));latestJump.setElevation(dp(4));latestJump.setOnClickListener(v->{if(chatAdapter.getCount()>0)scroll.setSelection(chatAdapter.getCount()-1);});FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(-2,dp(40),android.view.Gravity.BOTTOM|android.view.Gravity.RIGHT);jumpParams.setMargins(0,0,dp(12),dp(10));transcript.addView(latestJump,jumpParams);latestJump.setVisibility(View.GONE);historyArea.addView(transcript,new LinearLayout.LayoutParams(0,-1,1));
+        FrameLayout transcript=new FrameLayout(this);transcript.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
+        latestJump=text("",12,foreground);latestJump.setContentDescription("回到最新");latestJump.setTextIsSelectable(false);
+        latestJump.setGravity(android.view.Gravity.CENTER);latestJump.setPadding(dp(9),0,dp(9),0);
+        UiIcon down=new UiIcon("down",foreground);down.setBounds(0,0,dp(20),dp(20));
+        latestJump.setCompoundDrawables(down,null,null,null);
+        GradientDrawable jump=rounded(palette.dark?0xff303030:0xffffffff,24);
+        jump.setStroke(dp(1),palette.dark?0xff444444:0xffe2e2e2);latestJump.setBackground(jump);latestJump.setElevation(dp(3));
+        latestJump.setOnClickListener(v->{
+            TranscriptListView page=scroll;
+            if(page.endTextSelection())page.postOnAnimation(page::toBottom);
+            else page.toBottom();
+        });
+        FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(dp(38),dp(38),android.view.Gravity.BOTTOM|android.view.Gravity.CENTER_HORIZONTAL);
+        jumpParams.bottomMargin=dp(8);transcript.addView(latestJump,jumpParams);latestJump.setVisibility(View.GONE);
         jumpRail=new ConversationRail(this,new ConversationRail.Listener(){public void preview(ConversationRail.Entry entry,int index,int count,float y){showRailPreview(entry,index,count,y);}public void commit(ConversationRail.Entry entry){jumpTo(entry.key);}public void end(){dismissRailPreview();}});
-        jumpRail.setOnClickListener(v->jumpDialog());historyArea.addView(jumpRail,new LinearLayout.LayoutParams(dp(30),-1));railChat="";root.addView(historyArea,new LinearLayout.LayoutParams(-1,0,1));
+        jumpRail.setOnClickListener(v->jumpDialog());
+        FrameLayout.LayoutParams rail=new FrameLayout.LayoutParams(dp(ConversationRail.TOUCH_WIDTH),-1,android.view.Gravity.RIGHT);
+        rail.rightMargin=-dp(9);transcript.addView(jumpRail,rail);railChat="";
+        root.addView(transcript,new LinearLayout.LayoutParams(-1,0,1));
         scroll.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScroll(AbsListView v,int first,int count,int total){highlightJumpRail(first);updateLatestJump();}public void onScrollStateChanged(AbsListView v,int state){listScrolling=state!=SCROLL_STATE_IDLE;if(!listScrolling&&deferredRows!=null){renderHandler.removeCallbacks(flushRows);java.util.List<ChatRows.Row> rows=deferredRows;deferredRows=null;applyRows(rows);}}});
         questionArea=new InlineQuestionsView(this,()->root.getHeight()-root.getPaddingTop()-root.getPaddingBottom());questionContent=vertical();questionArea.addView(questionContent);questionArea.setVisibility(View.GONE);questionSignature="";questionChat="";root.addView(questionArea,new LinearLayout.LayoutParams(-1,-2));
-        LinearLayout dock = vertical(); dock.setPadding(dp(10),dp(4),dp(10),dp(8)); dock.setBackground(rounded(surface(38,38,38),24));
-        queueChip=text("",12,accent);queueChip.setPadding(dp(12),dp(8),dp(12),dp(4));queueChip.setTextIsSelectable(false);queueChip.setVisibility(View.GONE);queueChip.setOnClickListener(v->queueDialog());dock.addView(queueChip);
-        composer = field("发送消息"); composer.setBackgroundColor(Color.TRANSPARENT); composer.setSingleLine(false); composer.setMaxLines(6); composer.setMinLines(1); composer.setPadding(dp(12),dp(12),dp(8),dp(12)); composer.setText(drafts.containsKey(selectedThreadId) ? drafts.get(selectedThreadId) : "");
+        runClock=new RunClock(this);
+        LinearLayout.LayoutParams clockParams=new LinearLayout.LayoutParams(-2,-2);
+        clockParams.gravity=android.view.Gravity.CENTER_HORIZONTAL;clockParams.bottomMargin=dp(5);
+        root.addView(runClock,clockParams);
+        LinearLayout dock=vertical();dock.setPadding(dp(5),dp(4),dp(8),dp(5));
+        GradientDrawable tray=rounded(palette.dark?0xff333333:0xffffffff,19);
+        tray.setStroke(dp(1),palette.dark?0xff3b3b3b:0xffdcdcdc);dock.setBackground(tray);
+        if(!palette.dark)dock.setElevation(dp(2));
+        queueChip=text("",12,accent);queueChip.setPadding(dp(10),dp(6),dp(10),dp(3));
+        queueChip.setTextIsSelectable(false);queueChip.setVisibility(View.GONE);queueChip.setOnClickListener(v->queueDialog());dock.addView(queueChip);
+        tools.attach(dock);
+        composer=field("和 Codex 一起工作");composer.setBackground(null);composer.setTextSize(16);
+        composer.setSingleLine(false);composer.setMaxLines(6);composer.setMinLines(1);
+        composer.setPadding(dp(10),dp(10),dp(9),dp(12));composer.setMinHeight(dp(46));
+        composer.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
+        composer.setLineSpacing(dp(2),1.05f);
+        composer.setText(drafts.containsKey(selectedThreadId)?drafts.get(selectedThreadId):"");
         dock.addView(composer,new LinearLayout.LayoutParams(-1,-2));
         LinearLayout controls=new LinearLayout(this);controls.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        modelChoice=powerText("选择模型  ⌄",12,muted);modelChoice.setTextIsSelectable(false);modelChoice.setSingleLine(true);modelChoice.setEllipsize(android.text.TextUtils.TruncateAt.END);modelChoice.setPadding(dp(10),dp(10),dp(4),dp(10));modelChoice.setContentDescription("选择模型与思考强度");modelChoice.setOnClickListener(v->modelDialog());controls.addView(modelChoice,new LinearLayout.LayoutParams(0,dp(48),1));
-        sendModeChoice=text("排队  ⌄",12,foreground);sendModeChoice.setTextIsSelectable(false);sendModeChoice.setGravity(android.view.Gravity.CENTER);sendModeChoice.setPadding(dp(8),0,dp(8),0);sendModeChoice.setOnClickListener(v->chooseSendMode());controls.addView(sendModeChoice,new LinearLayout.LayoutParams(dp(76),dp(48)));
-        send = icon("send","发送消息",true); controls.addView(send,new LinearLayout.LayoutParams(dp(44),dp(44))); dock.addView(controls);root.addView(dock);
-        send.setOnLongClickListener(v->{if(speechInput!=null&&speechInput.running())speechInput.stop();else if(composer.getText().toString().trim().isEmpty())beginVoiceInput();else toast("点击发送消息");return true;});
+        ImageButton plus=toolbarIcon("plus","添加内容");
+        plus.setOnClickListener(this::insertMenu);controls.addView(plus,new LinearLayout.LayoutParams(dp(40),dp(44)));
+        sendModeChoice=text("",12,muted);sendModeChoice.setTextIsSelectable(false);
+        sendModeChoice.setGravity(android.view.Gravity.CENTER_VERTICAL);sendModeChoice.setPadding(dp(2),0,dp(6),0);
+        sendModeChoice.setOnClickListener(v->chooseSendMode());controls.addView(sendModeChoice,new LinearLayout.LayoutParams(-2,dp(44)));
+        modelChoice=text("Codex",13,foreground);modelChoice.setTextIsSelectable(false);modelChoice.setSingleLine(true);
+        modelChoice.setGravity(android.view.Gravity.END|android.view.Gravity.CENTER_VERTICAL);
+        modelChoice.setEllipsize(android.text.TextUtils.TruncateAt.END);modelChoice.setPadding(dp(2),0,0,0);
+        modelChoice.setContentDescription("选择模型与思考强度");
+        modelChoice.setOnClickListener(v->modelDialog());controls.addView(modelChoice,new LinearLayout.LayoutParams(0,dp(44),1));
+        microphone=toolbarIcon("mic","语音输入");
+        microphone.setOnClickListener(v->{if(speechInput!=null&&speechInput.running())speechInput.stop();else beginVoiceInput();});
+        controls.addView(microphone,new LinearLayout.LayoutParams(dp(40),dp(44)));
+        send=icon("send","发送消息",true);send.setPadding(dp(10),0,dp(10),0);send.setStateListAnimator(null);
+        controls.addView(send,new LinearLayout.LayoutParams(dp(38),dp(38)));dock.addView(controls);root.addView(dock);
         sendStatus = text("正在同步聊天状态…", 11, muted); sendStatus.setGravity(android.view.Gravity.CENTER); sendStatus.setTextIsSelectable(false); root.addView(sendStatus);
-        sendStatus.setOnClickListener(view -> { toast("正在重新同步所选聊天"); beginPolling(true); });
+        sendStatus.setOnClickListener(view -> {
+            if (MobileState.isMissing(currentState,selectedThreadId)) { chooseChat(); return; }
+            toast("正在重新同步所选聊天"); beginPolling(true);
+        });
         send.setOnClickListener(view -> {
-            if(speechInput!=null&&speechInput.running()){if(composer.getText().toString().trim().isEmpty()){speechInput.stop();return;}cancelVoice();}
+            if(speechInput!=null&&speechInput.running()){speechInput.stop();return;}
             String action=composerAction();
             if("interrupt".equals(action)){try{command(new JSONObject().put("op","interrupt").put("turnId",MobileState.activeTurnId(currentThread)),false);}catch(Exception e){toast(error(e));}}
             else if(!"none".equals(action))submit(action);
-            else if(composer.getText().toString().trim().isEmpty()&&!isSending())toast("长按按钮，语音输入");
+
         });
         composer.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int start,int before,int count){if(!voiceUpdating&&speechInput!=null&&speechInput.running())cancelVoice();setButtons(currentThread!=null&&currentThread.optBoolean("ready"));}public void afterTextChanged(android.text.Editable e){}});
         setButtons(false);
-        RemoteApi client = api;
-        worker.execute(() -> {
-            try {
-                JSONObject cached = MobileState.offline(new HistoryCache(this, client.fingerprint).load());
-                runOnUiThread(() -> { if (api != client || isDestroyed() || (currentState != null && currentState.optBoolean("online"))) return; try { render(cached); } catch (Exception ignored) {} });
-            } catch (Exception error) { runOnUiThread(() -> { if (api == client) status.setText("本地缓存读取失败，将重新同步电脑历史"); }); }
-        });
+        // The service restores the encrypted snapshot once and publishes
+        // it through the same receiver as subsequent live updates.
+    }
+    private ImageButton toolbarIcon(String name,String description){
+        ImageButton view=new ImageButton(this);view.setContentDescription(description);
+        view.setImageDrawable(new UiIcon(name,foreground));view.setBackground(null);
+        view.setPadding(dp(10),dp(12),dp(10),dp(12));view.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        return view;
+    }
+    private void insertMenu(View anchor){
+        LinearLayout panel=vertical();panel.setBackground(rounded(surface(43,43,43),18));
+        panel.setPadding(dp(8),dp(8),dp(8),dp(8));PopupWindow[] menu={null};
+        String[] labels={"粘贴文本","插入代码块","引用上一条回复","选择图片","添加文件"};
+        String[] icons={"copy","terminal","back","image","file"};
+        String reply="";
+        for(int i=chatAdapter.getCount()-1;i>=0;i--){
+            ChatRows.Row row=chatAdapter.getItem(i);
+            if("message".equals(row.type)&&row.data.optBoolean("final")){
+                reply=ChatRows.displayText(row.data.optString("text"));break;
+            }
+        }
+        String previous=reply,chat=selectedThreadId;
+        for(int pos=0;pos<labels.length;pos++){
+            int i=(pos+3)%labels.length;
+            if(i==2&&previous.isEmpty())continue;
+            TextView item=text(labels[i],15,foreground);item.setTextIsSelectable(false);
+            item.setGravity(android.view.Gravity.CENTER_VERTICAL);item.setPadding(dp(10),0,dp(10),0);
+            UiIcon glyph=new UiIcon(icons[i],muted);glyph.setBounds(0,0,dp(18),dp(18));
+            item.setCompoundDrawables(glyph,null,null,null);item.setCompoundDrawablePadding(dp(12));
+            int action=i;
+            item.setOnClickListener(v->{
+                menu[0].dismiss();if(!chat.equals(selectedThreadId))return;composer.requestFocus();
+                if(action==3||action==4){
+                    if(api==null||chat.isEmpty()){toast("请先选择聊天");return;}
+                    tools.pick(composeKey(),action==3);return;
+                }
+                if(action==0){
+                    if(!composer.onTextContextMenuItem(android.R.id.pasteAsPlainText))toast("剪贴板中没有文本");
+                    return;
+                }
+                int start=Math.max(0,Math.min(composer.getSelectionStart(),composer.getSelectionEnd()));
+                int end=Math.max(start,Math.max(composer.getSelectionStart(),composer.getSelectionEnd()));
+                String line=start==0||composer.getText().charAt(start-1)=='\n'?"":"\n";
+                String block=action==1?"```\n"+composer.getText().subSequence(start,end)+"\n```\n":
+                        "> "+previous.trim().replace("\n","\n> ")+"\n\n";
+                composer.getText().replace(start,end,line+block);
+                composer.setSelection(start+line.length()+block.length()-(action==1?5:0));
+            });
+            panel.addView(item,new LinearLayout.LayoutParams(-1,dp(46)));
+        }
+        menu[0]=AnchoredMenu.show(this,anchor,panel,dp(218),false);
+    }
+    private void slashCommand(String name){
+        if(composer==null||isSending())return;
+        if("skills".equals(name)){
+            composer.setText("/");composer.setSelection(1);tools.skillsOnly();return;
+        }
+        if("compact".equals(name)&&(!MobileState.supports(currentThread,"compact")||currentThread==null||
+                currentThread.optJSONObject("capabilities")==null||!MobileState.activeTurnId(currentThread).isEmpty())){
+            toast("当前聊天无法压缩，请确认电脑支持且任务已结束");return;
+        }
+        if("model".equals(name)&&!modelChoice.isEnabled()){toast("当前连接无法选择模型");return;}
+        if("new".equals(name)&&!MobileState.canCreateThreads(currentState)){toast("当前连接不支持新建聊天");return;}
+        composer.setText("");
+        switch(name){
+            case "":composer.requestFocus();break;
+            case "model":modelDialog();break;
+            case "new":createProjectChat(selectedThreadId);break;
+            case "queue":queueDialog();break;
+            case "search":jumpDialog();break;
+            case "settings":settingsPage();break;
+            case "sync":beginPolling(true);toast("正在重新同步");break;
+            case "usage":usageDialog();break;
+            case "status":
+                new AppSheet(this,"会话状态","info")
+                    .message((status.getText().toString().startsWith(computerLabel())?"":computerLabel()+"\n")
+                        +status.getText()+"\n"+selectChat.getText()+"\n"+modelChoice.getText())
+                    .primary("知道了",null).show();break;
+            case "compact":
+                String key=composeKey();
+                new AppSheet(this,"压缩当前会话？","file")
+                    .message("电脑将生成上下文摘要，会消耗模型用量。")
+                    .primary("压缩",()->{
+                        if(!key.equals(composeKey())||currentThread==null||!selectedThreadId.equals(currentThread.optString("id")))return;
+                        try{command(new JSONObject().put("op","compact"),false);}catch(Exception e){toast(error(e));}
+                    }).cancel("取消").show();break;
+            case "help":
+                new AppSheet(this,"斜杠命令","help")
+                    .message("输入 / 筛选命令，点击即可执行。")
+                    .message("输入 /skills 查看电脑上的技能，选择后随下一条消息提交。")
+                    .message("点 ＋ 添加图片或文件，发送时才会上传。")
+                    .primary("知道了",null).show();break;
+        }
     }
     private void submit(String operation) {
+        if("slash".equals(operation)){slashCommand(SlashCommands.action(composer.getText().toString()));return;}
+
         String blocked = MobileState.unavailableReason(currentState, currentThread, isSending());
         if (!blocked.isEmpty()) { toast(blocked); return; }
         String value = composer.getText().toString();
-        if (value.trim().isEmpty()) { toast("请先输入消息"); return; }
-        try { command(new JSONObject().put("op", operation).put("text", value), true); } catch (Exception e) { toast(error(e)); }
+        if (value.trim().isEmpty()&&!tools.has(composeKey())) { toast("请先输入消息"); return; }
+        try {
+            String key=modelCacheKey(api,selectedThreadId);
+            JSONObject payload=new JSONObject().put("op",operation).put("text",value);
+            NextTurnModels.Choice sent=nextModels.attach(key,currentThread,payload);
+            command(payload,true,()->{
+                nextModels.accepted(key,sent);
+                if(currentThread!=null&&api!=null&&key.equals(modelCacheKey(api,selectedThreadId)))refreshModelLabel();
+            });
+        } catch (Exception e) { toast(error(e)); }
     }
     private void command(JSONObject payload, boolean clearComposer){command(payload,clearComposer,null);}
     private void command(JSONObject payload, boolean clearComposer,Runnable confirmed){command(payload,clearComposer,confirmed,null);}
@@ -446,73 +836,195 @@ public final class MainActivity extends Activity {
         try { if (!payload.has("threadId")) payload.put("threadId", currentThread.getString("id")); } catch (Exception e) { return; }
         RemoteApi client = api; int epoch = generation; String textBefore = composer.getText().toString();
         String id=UUID.randomUUID().toString(),chat=payload.optString("threadId");
-        final java.util.Set<String> before;try{before=new java.util.HashSet<>(SentMessages.users(currentThread).keySet());}catch(Exception e){return;}
-        if(!commands.begin(chat,id))return;setButtons(false);RemoteApi channel=client.readChannel();commandChannels.put(id,channel);
+        String blocked=MobileState.unavailableReason(currentState,currentThread,false);
+        if(!chat.equals(currentThread.optString("id"))||!MobileState.supports(currentThread,payload.optString("op"))||!blocked.isEmpty()){
+            if(failed!=null)failed.run();
+            toast(blocked.isEmpty()?"当前聊天不支持该操作，请在电脑处理":blocked);return;
+        }
+        final java.util.Set<String> before;try{before=new java.util.HashSet<>(SentMessages.users(currentThread).keySet());}catch(Exception e){if(failed!=null)failed.run();return;}
+        String scope=modelCacheKey(client,chat);
+        ComposerDraft extra=clearComposer&&tools.has(scope)?tools.snapshot(scope):null;
+        if(extra!=null){
+            String reason=extra.blocked(currentThread,payload.optString("op"));
+            if(!reason.isEmpty()){toast(reason);return;}
+        }
+        if(!commands.begin(chat,id)){if(failed!=null)failed.run();return;}setButtons(false);RemoteApi channel=client.readChannel();commandChannels.put(id,channel);
         worker.execute(() -> {
             try {
+                if(extra!=null){
+                    tools.upload(scope,channel,chat,payload,extra,()->epoch==generation);
+                    if(epoch!=generation)return;
+                }
                 channel.call("POST", "/v1/command", payload, id);
                 runOnUiThread(() -> { if (epoch == generation && client == api) {
-                    if(clearComposer&&("start".equals(payload.optString("op"))||"steer".equals(payload.optString("op")))){sentMessages.accepted(chat,id,payload.optString("text"),before);if(chat.equals(selectedThreadId)){renderRevision++;scheduleRows();}}
+                    if(extra!=null)tools.accepted(scope,extra);
+                    if(extra==null&&clearComposer&&("start".equals(payload.optString("op"))||"steer".equals(payload.optString("op")))){sentMessages.accepted(chat,id,payload.optString("text"),before);if(chat.equals(selectedThreadId)){renderRevision++;scheduleRows();}}
                     if (clearComposer && payload.optString("threadId").equals(selectedThreadId) && composer.getText().toString().equals(textBefore)) { composer.setText(""); drafts.remove(selectedThreadId); }
+                    if(clearComposer&&!chat.equals(selectedThreadId))drafts.remove(chat,textBefore);
                     if("model".equals(payload.optString("op"))){JSONObject cached=modelCache.get(modelCacheKey(client,payload.optString("threadId")));if(cached!=null)try{cached.put("current",new JSONObject().put("model",payload.optString("model")).put("effort",payload.optString("effort")).put("serviceTier",payload.optString("serviceTier",cached.optJSONObject("current")==null?"default":cached.optJSONObject("current").optString("serviceTier","default"))));}catch(Exception ignored){}}
                     if(confirmed!=null)confirmed.run();
                 } });
             } catch (Exception e) { runOnUiThread(() -> { if (epoch == generation && client == api){if(failed!=null)failed.run();toast("提交未确认，请检查聊天状态后再操作：" + error(e));} }); }
-            finally { channel.cancel();runOnUiThread(() -> {commandChannels.remove(id);commands.finish(chat,id);if(epoch==generation&&client==api)setButtons(currentThread!=null&&currentThread.optBoolean("ready"));}); }
+            finally { channel.cancel();runOnUiThread(() -> {commandChannels.remove(id);commands.finish(chat,id);if(extra!=null&&epoch==generation)tools.progress(scope,"");if(epoch==generation&&client==api)setButtons(currentThread!=null&&currentThread.optBoolean("ready"));}); }
         });
     }
     private void setButtons(boolean ready) {
         if (send == null) return;
-        boolean active = !MobileState.activeTurnId(currentThread).isEmpty();
+        tools.bind(api,selectedThreadId,currentThread,composer.getText().toString(),isSending());
         String reason = MobileState.unavailableReason(currentState, currentThread, isSending());
         ready = ready && reason.isEmpty();
         String action=composerAction();
-        if(sendModeChoice!=null){sendModeChoice.setText("steer".equals(sendMode())?"插话  ⌄":"排队  ⌄");sendModeChoice.setContentDescription("发送模式："+("steer".equals(sendMode())?"立即插话":"排队发送")+"，点击切换");}
-        boolean dictating=speechInput!=null&&speechInput.running(),empty=composer.getText().toString().trim().isEmpty(),stop="interrupt".equals(action)&&!dictating,voice=empty&&!stop&&!isSending();send.setEnabled(ready&&!"none".equals(action)||empty&&!isSending());send.setAlpha(send.isEnabled()?1f:.35f);
-        send.setBackground(rounded(stop?foreground:(palette.dark?0xff3478f6:0xff2867d7),22));
-        UiIcon image=new UiIcon(stop?"stop":voice?"voice":"send",stop?background:Color.WHITE);image.setBounds(0,0,dp(20),dp(20));send.setCompoundDrawables(image,null,null,null);
-        send.setContentDescription(dictating&&empty?"正在语音输入，点击结束":isSending()?"正在提交":stop?"停止当前回复，长按语音输入":voice?"语音输入，长按开始":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
+        if(sendModeChoice!=null){
+            boolean available=MobileState.supports(currentThread,"queue")||MobileState.supports(currentThread,"steer");
+            String mode=sendMode(),label=!MobileState.supports(currentThread,mode)?"模式":"steer".equals(mode)?"插话":"排队";
+            sendModeChoice.setVisibility(available&&(!MobileState.activeTurnId(currentThread).isEmpty()||MobileState.supports(currentThread,"queue"))?View.VISIBLE:View.GONE);
+            sendModeChoice.setEnabled(ready);sendModeChoice.setAlpha(ready?1f:.5f);
+            sendModeChoice.setText(label+"  ⌄");
+            sendModeChoice.setContentDescription("模式".equals(label)?"选择可用的发送模式":"发送模式："+label+"，点击切换");
+        }
+        boolean dictating=speechInput!=null&&speechInput.running(),empty=composer.getText().toString().trim().isEmpty();
+        boolean stop="interrupt".equals(action);
+        microphone.setEnabled(dictating||empty&&!isSending());
+        microphone.setAlpha(microphone.isEnabled()?1f:.4f);
+        microphone.setContentDescription(dictating?"停止语音输入":"语音输入");
+        microphone.setImageDrawable(new UiIcon(dictating?"stop":"mic",dictating?0xfffc625d:foreground));
+        send.setEnabled(!dictating&&(ready&&!"none".equals(action)||"slash".equals(action)));send.setAlpha(send.isEnabled()?1f:.35f);
+        send.setBackground(rounded(foreground,20));
+        UiIcon image=new UiIcon(stop?"stop":"send",background);image.setBounds(0,0,dp(18),dp(18));send.setCompoundDrawables(image,null,null,null);
+        send.setContentDescription(isSending()?"正在提交":stop?"停止当前回复":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
         JSONArray queued=currentThread==null?null:currentThread.optJSONArray("queuedMessages");if(queueChip!=null){int count=queued==null?0:queued.length();queueChip.setVisibility(count==0?View.GONE:View.VISIBLE);queueChip.setText("已排队 "+count+" 条 · 点击查看");}
-        if (sendStatus != null) sendStatus.setText(dictating&&!voiceStatus.isEmpty()?voiceStatus:reason.isEmpty()
-            ? active ? (stop?"正在回复 · 点击方形按钮停止":"queue".equals(action)?"排队模式 · 当前任务结束后按顺序发送":"插话模式 · 立即补充到当前任务") : "queue".equals(action)?"消息将加入现有队列，按顺序发送":"消息发送至电脑上的 Codex"
-            : reason + " · 点此重新同步");
+        if(sendStatus!=null){
+            String hint=dictating?voiceStatus:!reason.isEmpty()?reason+(isSending()?"":" · 点此重新同步"):
+                    !empty&&("none".equals(action)||"steer".equals(action)||"queue".equals(action))
+                    ? MobileState.composerHint(currentThread,action,sendMode(),false):"";
+            if(!tools.hint(composeKey()).isEmpty())hint=tools.hint(composeKey());
+            if(hint.isEmpty()&&api!=null&&nextModels.get(modelCacheKey(api,selectedThreadId))!=null)
+                hint="模型选择将在下一轮发送时生效";
+            if(MobileState.isMissing(currentState,selectedThreadId))hint="此会话已不在电脑列表中，点此选择其他会话";
+            sendStatus.setText(hint);sendStatus.setVisibility(hint.isEmpty()?View.GONE:View.VISIBLE);
+        }
     }
+    private void conversationMenu(View anchor){
+        LinearLayout choices=vertical();choices.setPadding(dp(7),dp(8),dp(7),dp(8));
+        choices.setBackground(rounded(surface(43,43,43),18));
+        PopupWindow[] menu={null};
+        String[] names={"定位对话","重新同步","切换电脑","扫码添加电脑","连接方式","设置"};
+        String[] icons={"search","reset","desktop","scan","bolt","settings"};
+        Runnable[] actions={this::jumpDialog,()->beginPolling(true),this::computersDialog,()->addComputer(true),this::connectionModeDialog,this::settingsPage};
+        for(int i=0;i<names.length;i++){
+            TextView option=text(names[i],15,foreground);option.setTextIsSelectable(false);
+            option.setGravity(android.view.Gravity.CENTER_VERTICAL);option.setPadding(dp(12),0,dp(12),0);
+            UiIcon icon=new UiIcon(icons[i],foreground);icon.setBounds(0,0,dp(18),dp(18));
+            option.setCompoundDrawables(icon,null,null,null);option.setCompoundDrawablePadding(dp(12));
+            Runnable action=actions[i];option.setOnClickListener(v->{menu[0].dismiss();action.run();});
+            choices.addView(option,new LinearLayout.LayoutParams(-1,dp(46)));
+        }
+        String notice=currentThread==null?"":currentThread.optString("connectionNotice");
+        if(!notice.isEmpty()){TextView info=text(notice,12,muted);info.setTextIsSelectable(false);
+            info.setPadding(dp(12),dp(6),dp(12),dp(8));choices.addView(info);}
+        menu[0]=AnchoredMenu.show(this,anchor,choices,dp(246),false);
+    }
+    private Runnable refreshQueuePanel;
     private void queueDialog(){
-        if(currentThread==null)return;JSONArray messages=currentThread.optJSONArray("queuedMessages");if(messages==null||messages.length()==0){toast("暂无排队消息");return;}
-        android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"排队消息");ScrollView scroll=new ScrollView(this);LinearLayout items=vertical();scroll.addView(items);page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null)continue;LinearLayout card=vertical();card.setPadding(dp(14),dp(12),dp(14),dp(12));card.setBackground(rounded(surface(38,38,38),18));TextView label=text((i+1)+". "+message.optString("text"),14,foreground);label.setMaxLines(5);card.addView(label);Button remove=button("移出队列");String state=message.optString("status");remove.setEnabled(!state.equals("sending")&&!state.equals("outcome-unknown"));remove.setOnClickListener(v->{try{command(new JSONObject().put("op","queue-remove").put("messageId",message.getString("id")),false,dialog::dismiss);}catch(Exception e){toast(error(e));}});card.addView(remove);LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(10);items.addView(card,space);}
-        dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(Math.min(dp(420),getResources().getDisplayMetrics().widthPixels-dp(24)),(int)(getResources().getDisplayMetrics().heightPixels*.72f));
+        if(currentThread==null)return;
+        JSONArray initial=currentThread.optJSONArray("queuedMessages");
+        if(initial==null||initial.length()==0){toast("暂无排队消息");return;}
+        String chat=currentThread.optString("id");
+        android.app.Dialog dialog=new android.app.Dialog(this);
+        LinearLayout page=panel(dialog,"排队消息"),items=vertical();
+        ScrollView body=new ScrollView(this);body.addView(items);
+        page.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+        String[] signature={""};
+        Runnable refresh=()->{
+            if(currentThread==null||!chat.equals(currentThread.optString("id"))){dialog.dismiss();return;}
+            JSONArray messages=currentThread.optJSONArray("queuedMessages");
+            if(messages==null||messages.length()==0){dialog.dismiss();return;}
+            boolean canRemove=MobileState.supports(currentThread,"queue-remove")
+                &&MobileState.unavailableReason(currentState,currentThread,false).isEmpty();
+            String next=canRemove+messages.toString();
+            if(next.equals(signature[0]))return;
+            signature[0]=next;
+            items.removeAllViews();
+            for(int i=0;i<messages.length();i++){
+                JSONObject message=messages.optJSONObject(i);
+                if(message==null)continue;
+                LinearLayout card=vertical();
+                card.setPadding(dp(14),dp(10),dp(14),dp(12));
+                card.setBackground(rounded(surface(38,38,38),18));
+                String state=message.optString("status"),id=message.optString("id");
+                boolean pending="sending".equals(state)||"outcome-unknown".equals(state);
+                boolean removable=canRemove&&message.optBoolean("removable",true)&&!pending&&!id.isEmpty();
+                String detail="sending".equals(state)?"正在发送":"outcome-unknown".equals(state)?"发送状态待确认":removable?"等待执行":"请在电脑管理";
+                card.addView(text("第 "+(i+1)+" 条 · "+detail,12,muted));
+                card.addView(text(message.optString("text"),15,foreground));
+                if(removable){
+                    Button remove=easyTierSecondary("移出队列");
+                    remove.setOnClickListener(v->{
+                        if(!chat.equals(selectedThreadId)||isSending())return;
+                        try{command(new JSONObject().put("op","queue-remove").put("messageId",id),false,dialog::dismiss);}
+                        catch(Exception e){toast(error(e));}
+                    });
+                    card.addView(remove);
+                }
+                LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);
+                space.bottomMargin=dp(10);items.addView(card,space);
+            }
+        };
+        refreshQueuePanel=refresh;
+        dialog.setOnDismissListener(d->{if(refreshQueuePanel==refresh)refreshQueuePanel=null;});
+        dialog.show();
+        dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dialog.getWindow().setLayout(Math.min(dp(420),getResources().getDisplayMetrics().widthPixels-dp(24)),(int)(getResources().getDisplayMetrics().heightPixels*.72f));
+        refresh.run();
     }
     private void render(JSONObject state) throws Exception {
+        if (switchingComputer || api == null || state == null || !api.fingerprint.equals(state.optString("computer", api.fingerprint))) return;
         if(connectionGuideVisible){currentState=state;return;}
         currentState = state;
-        if(!selectedThreadId.isEmpty()&&selectedThreadId.equals(state.optString("recoveredSelectionFrom"))){drafts.put(selectedThreadId,composer==null?"":composer.getText().toString());selectedThreadId=state.optString("selectedThreadId");if(composer!=null)composer.setText(drafts.containsKey(selectedThreadId)?drafts.get(selectedThreadId):"");}
+        refreshSettings();
         if(appUpdates!=null&&api!=null&&state.optBoolean("online"))appUpdates.desktop(state.optString("desktopVersion"),api.fingerprint);
-        JSONArray threads = state.optJSONArray("threads"); if (threads == null) threads = new JSONArray();
         if (selectedThreadId.isEmpty()) selectedThreadId = state.optString("selectedThreadId");
-        if (selectedThreadId.isEmpty() && threads.length() > 0 && state.optString("recoveredSelectionFrom").isEmpty()) selectedThreadId = threads.getJSONObject(0).getString("id");
-        currentThread = null;
-        for (int i = 0; i < threads.length(); i++) if (threads.getJSONObject(i).getString("id").equals(selectedThreadId)) currentThread = threads.getJSONObject(i);
+        boolean missing = MobileState.isMissing(state, selectedThreadId);
+        currentThread = missing ? null : SessionTarget.findThread(state,selectedThreadId);
         if(currentThread!=null){
-            JSONObject visibleThread=new JSONObject();java.util.Iterator<String> fields=currentThread.keys();while(fields.hasNext()){String key=fields.next();visibleThread.put(key,currentThread.get(key));}currentThread=visibleThread;JSONArray questions=currentThread.optJSONArray("questions"),shown=new JSONArray();
-            java.util.Set<String> hidden=getSharedPreferences("dismissedQuestions",MODE_PRIVATE).getStringSet("keys",java.util.Collections.emptySet());
-            if(questions!=null)for(int i=0;i<questions.length();i++){JSONObject request=questions.getJSONObject(i);if(!hidden.contains(questionDismissalKey(request)))shown.put(request);}
-            currentThread.put("questions",shown);
+            JSONObject visibleThread=new JSONObject();
+            java.util.Iterator<String> fields=currentThread.keys();
+            while(fields.hasNext()){String key=fields.next();visibleThread.put(key,currentThread.get(key));}
+            currentThread=visibleThread;
+            if(!MobileState.supports(currentThread,"approve"))currentThread.put("approvals",new JSONArray());
+            currentThread.put("questions",MobileState.visibleQuestions(currentThread,request->{
+                QuestionAnswers saved=questionDrafts.get(questionDismissalKey(request));
+                return saved!=null&&saved.accepted&&saved.questions.toString().equals(request.optJSONArray("questions").toString());
+            }));
         }
         updateConnectionDot();updateUsageIndicator();
+        runClock.bind(state.optBoolean("online")?currentThread:null);
         updateQuestionCards();
+        if(refreshQueuePanel!=null)refreshQueuePanel.run();
+        boolean modelEnabled=MobileState.unavailableReason(state,currentThread,false).isEmpty()&&MobileState.supports(currentThread,"model");
+        modelChoice.setEnabled(modelEnabled);
+        if(!modelEnabled){dismissModelPopup();modelOpenWanted="";if(currentThread==null)modelChoice.setText("Codex");modelChoice.setAlpha(.9f);}
+        else if(modelOpenWanted.isEmpty())modelChoice.setAlpha(1);
         if (currentThread == null) {
-            status.setText(state.optBoolean("online") ? "正在加载所选聊天历史…" : "离线 · 暂无该聊天的本地记录");
+            selectChat.setText(missing ? "选择其他会话" : "Codex");
+            fullTranscript=java.util.Collections.emptyList();
+            status.setText(missing ? "会话不可用 · "+computerLabel()
+                : state.optBoolean("online") ? "正在加载所选聊天历史…" : "离线 · 暂无该聊天的本地记录");
+            status.setContentDescription(status.getText()+"，切换连接方式");
+            latestJump.setVisibility(View.GONE);
             renderRevision++;renderHandler.removeCallbacks(prepareRows);deferredRows=null;chatAdapter.replace(java.util.Collections.emptyList());jumpRail.entries(java.util.Collections.emptyList());jumpRail.cancel();railChat="";setButtons(false);displayedChat="";return;
         }
         selectChat.setText(currentThread.optString("name", "Codex"));
+        MobileState.QuestionState questionState=MobileState.questionState(currentThread);
         status.setText(!state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
-            : currentThread.optBoolean("ready") ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":currentThread.optJSONArray("questions")!=null&&currentThread.optJSONArray("questions").length()>0?"等待回复":!MobileState.activeTurnId(currentThread).isEmpty()?"正在处理":"已连接电脑")
-            : "已连接 · 历史可读，桌面聊天尚未就绪");
+            : currentThread.optBoolean("ready")&&!"offline".equals(currentThread.optString("connectionMode")) ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":questionState!=MobileState.QuestionState.NONE?questionState.status:currentThread.optJSONArray("attentionRequests")!=null&&currentThread.optJSONArray("attentionRequests").length()>0?"等待电脑处理":!MobileState.activeTurnId(currentThread).isEmpty()?"正在处理":"已连接电脑")
+            : currentThread.optBoolean("historyReady")?"历史可读 · 桌面聊天尚未就绪":"正在加载桌面聊天…");
         if (SessionService.message.contains("保存失败")) status.append(" · " + SessionService.message);
-        status.append(" · "+networkModeLabel());
-        String selectedModel=currentThread.optString("model"),effort=currentThread.optString("reasoningEffort");((PowerLabel)modelChoice).power("ultra".equals(effort),"priority".equals(currentThread.optString("serviceTier")));modelChoice.setText(selectedModel.isEmpty()?"选择模型  ⌄":ModelPresentation.name(selectedModel)+(effort.isEmpty()?"":" · "+effortLabel(effort))+"  ⌄");
-        setButtons(currentThread.optBoolean("ready"));loadModels(false);
+        if("已连接电脑".contentEquals(status.getText()))status.setText(computerLabel()+" · "+networkModeLabel()+"  ›");
+        else status.append(" · "+computerLabel());
+        status.setContentDescription(status.getText()+"，切换连接方式");
+        refreshModelLabel();
+        setButtons(currentThread.optBoolean("ready"));if(modelEnabled)loadModels(false);
         renderRevision++;if(!currentThread.optString("id").equals(displayedChat))deferredRows=null;if(!renderHandler.hasCallbacks(prepareRows))renderHandler.postDelayed(prepareRows,100);
     }
     private void updateConnectionDot(){
@@ -523,10 +1035,17 @@ public final class MainActivity extends Activity {
     private void updateQuestionCards(){
         if(questionArea==null)return;JSONArray questions=currentThread==null?null:currentThread.optJSONArray("questions");
         boolean active=currentThread!=null&&currentThread.optBoolean("ready")&&!MobileState.activeTurnId(currentThread).isEmpty();
-        if(!active||questions==null)questions=new JSONArray();String signature=questions.toString(),chat=currentThread==null?"":currentThread.optString("id");
+        if(!active||questions==null)questions=new JSONArray();
+        String signature=questions.toString()+MobileState.supports(currentThread,"answer"),chat=currentKey()+":"+selectedThreadId;
         if(signature.equals(questionSignature)&&chat.equals(questionChat))return;
-        questionSignature=signature;questionChat=chat;questionContent.removeAllViews();
-        for(int i=0;i<questions.length();i++){JSONObject request=questions.optJSONObject(i);if(request!=null){View card=questionCard(new ChatRows.Row(chat+":question:"+request.optString("id"),"question",request));LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(8);questionContent.addView(card,space);}}
+        questionSignature=signature;questionChat=chat;
+        if(questionContent.hasFocus()){
+            getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(questionArea.getWindowToken(),0);
+            root.requestFocus();
+        }
+        for(QuestionAnswers model:questionDrafts.values())model.clearSecrets();
+        questionContent.removeAllViews();questionArea.scrollTo(0,0);
+        for(int i=0;i<questions.length();i++){JSONObject request=questions.optJSONObject(i);if(request!=null){View card=questionCard(request);LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(8);questionContent.addView(card,space);}}
         questionArea.setVisibility(questionContent.getChildCount()==0?View.GONE:View.VISIBLE);
     }
     private JSONObject visibleUsage(){return api!=null&&api.fingerprint.equals(SessionService.usageComputer)?SessionService.usage:null;}
@@ -556,11 +1075,19 @@ public final class MainActivity extends Activity {
         usagePopup=AnchoredMenu.show(this,usageRings,card,dp(292),false);usagePopup.setOnDismissListener(()->{usagePopup=null;usagePrimary=null;usageSecondary=null;usageUpdated=null;});
     }
     private View toolCard(JSONObject tool,String key) {
-        LinearLayout card=vertical();card.setPadding(dp(12),dp(4),dp(12),dp(8));card.setBackground(rounded(surface(29,29,29),12));
-        LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);header.setMinimumHeight(dp(46));
-        ImageView arrow=new ImageView(this);arrow.setImageDrawable(new UiIcon("next",muted));header.addView(arrow,new LinearLayout.LayoutParams(dp(16),dp(16)));
-        String state=tool.optString("status");String label="inProgress".equals(state)?"进行中":"failed".equals(state)?"失败":"completed".equals(state)?"已完成":"declined".equals(state)?"已拒绝":"";
-        TextView title=text(tool.optString("title","commandExecution".equals(tool.optString("toolType"))?"执行命令":"fileChange".equals(tool.optString("toolType"))?"修改文件":"工具调用")+(label.isEmpty()?"":" · "+label),13,muted);title.setTextIsSelectable(false);title.setPadding(dp(10),dp(8),0,dp(8));header.addView(title,new LinearLayout.LayoutParams(0,-2,1));card.addView(header);
+        LinearLayout card=vertical();card.setPadding(dp(12),0,dp(6),0);
+        LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        header.setMinimumHeight(dp(32));
+        ImageView arrow=new ImageView(this);arrow.setImageDrawable(new UiIcon("next",muted));
+        header.addView(arrow,new LinearLayout.LayoutParams(dp(13),dp(13)));
+        String state=tool.optString("status");
+        String label="inProgress".equals(state)?"进行中":ToolSummary.failureLabel(tool);
+        String action=tool.optString("title","工具调用"),subject=tool.optString("actionLabel");
+        if(!subject.isEmpty())action+=" "+subject;
+        TextView title=text(action+(label.isEmpty()?"":" · "+label),13,muted);
+        title.setTextIsSelectable(false);title.setIncludeFontPadding(false);
+        title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);title.setPadding(dp(7),dp(2),0,dp(2));
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));card.addView(header);
         LinearLayout details=vertical();
         boolean expanded=expandedTools.contains(key);if(expanded)fillToolDetails(details,tool);details.setVisibility(expanded?View.VISIBLE:View.GONE);arrow.setRotation(expanded?90:0);card.addView(details);
         header.setContentDescription((expanded?"收起工具：":"展开工具：")+title.getText());header.setOnClickListener(v->{boolean open=details.getVisibility()!=View.VISIBLE;if(open){expandedTools.add(key);if(details.getChildCount()==0)fillToolDetails(details,tool);}else expandedTools.remove(key);details.setVisibility(open?View.VISIBLE:View.GONE);arrow.setRotation(open?90:0);header.setContentDescription((open?"收起工具：":"展开工具：")+title.getText());});
@@ -576,20 +1103,82 @@ public final class MainActivity extends Activity {
         if(details.getChildCount()==0)details.addView(text("当前工具未提供更多详情。",12,muted));
     }
     private View toolGroup(ChatRows.Row row){
-        LinearLayout card=vertical();card.setPadding(dp(8),dp(4),dp(8),dp(6));card.setBackground(rounded(surface(29,29,29),12));
-        JSONArray tools=row.data.optJSONArray("items");int count=tools==null?0:tools.length();int running=0,failed=0;
-        for(int i=0;i<count;i++){String state=tools.optJSONObject(i).optString("status");if("inProgress".equals(state))running++;if("failed".equals(state))failed++;}
-        String label="工具调用 · "+count+" 项"+(running>0?" · "+running+" 项进行中":failed>0?" · "+failed+" 项失败":"");
-        TextView header=text("",13,muted);header.setTextIsSelectable(false);header.setPadding(dp(12),dp(12),dp(12),dp(12));header.setMinHeight(dp(48));card.addView(header);
-        LinearLayout details=vertical();card.addView(details);
-        Runnable fill=()->{if(details.getChildCount()>0||tools==null)return;for(int i=0;i<tools.length();i++){JSONObject tool=tools.optJSONObject(i);details.addView(toolCard(tool,row.key+":"+tool.optString("id","tool-"+i)));}};
-        boolean open=expandedTools.contains(row.key);if(open)fill.run();details.setVisibility(open?View.VISIBLE:View.GONE);header.setText((open?"⌄  ":"›  ")+label);header.setContentDescription((open?"收起工具调用":"展开工具调用")+"，共 "+count+" 项");
-        header.setOnClickListener(v->{boolean expand=details.getVisibility()!=View.VISIBLE;if(expand){expandedTools.add(row.key);fill.run();}else expandedTools.remove(row.key);details.setVisibility(expand?View.VISIBLE:View.GONE);header.setText((expand?"⌄  ":"›  ")+label);header.setContentDescription((expand?"收起工具调用":"展开工具调用")+"，共 "+count+" 项");});
+        JSONArray tools=row.data.optJSONArray("items");
+        LinearLayout card=vertical();ToolSummary activity=new ToolSummary(tools);
+        boolean open=expandedTools.contains(row.key);
+        View.OnClickListener toggle=v->{
+            if(!expandedTools.add(row.key))expandedTools.remove(row.key);
+            chatAdapter.notifyDataSetChanged();
+        };
+        if(activity.isAgents()){
+            java.util.List<JSONObject> agents=activity.agentRows();
+            boolean group=agents.size()>1;
+            card.addView(conversation.agents(agents,activity.title(),group&&open,group?toggle:null));
+            if(group&&open){
+                LinearLayout list=vertical();list.setPadding(dp(24),0,0,0);
+                for(JSONObject agent:agents)list.addView(conversation.agents(
+                    java.util.Collections.singletonList(agent),ToolSummary.agentTitle(agent),false,null));
+                card.addView(list);
+            }
+            return card;
+        }
+        card.addView(conversation.toolSummary(activity,open,row.data.optBoolean("running"),toggle));
+        if(open)for(int i=0;i<tools.length();i++){
+            JSONObject tool=tools.optJSONObject(i);
+            if(tools.length()==1){
+                LinearLayout details=vertical();details.setPadding(dp(12),dp(5),dp(12),dp(8));
+                details.setBackground(rounded(palette.dark?0xff232323:0xfff6f6f6,12));
+                String failure=ToolSummary.failureLabel(tool);
+                if(!failure.isEmpty())details.addView(text(tool.optString("title","工具调用")+" · "+failure,13,muted));
+                fillToolDetails(details,tool);card.addView(details);
+            }else card.addView(toolCard(tool,row.key+":"+tool.optString("id","tool-"+i)));
+        }
         return card;
+    }
+    private View gallery(ChatRows.Row row){
+        LinearLayout card=vertical();
+        JSONArray refs=row.data.optJSONArray("files");
+        boolean generated="generated".equals(row.type);
+        boolean available=ChatRows.canShowImages(refs);
+        boolean visible=generated||available&&!collapsedImages.contains(row.key);
+        if(!generated){
+            String label="已查看 "+(refs==null?0:refs.length())+" 张图像";
+            card.addView(conversation.disclosure("images",label,visible,!available?null:v->{
+                if(!collapsedImages.add(row.key))collapsedImages.remove(row.key);
+                chatAdapter.notifyDataSetChanged();
+            }));
+        }else if(refs==null||refs.length()==0){
+            String status=row.data.optString("status");
+            card.addView(text("inProgress".equals(status)?"正在生成图像":"failed".equals(status)?"生成图像失败":"已生成图像",14,muted));
+        }
+        if(visible&&refs!=null&&refs.length()>0)
+            chatFiles.gallery(card,refs,currentThread.optString("id"),api,generated);
+        return card;
+    }
+    private void toggleWork(ChatRows.Row row,View header) {
+        int[] y=new int[2],list=new int[2];header.getLocationInWindow(y);scroll.getLocationInWindow(list);
+        if(!expandedWork.add(row.key))expandedWork.remove(row.key);
+        java.util.List<ChatRows.Row> next=ChatRows.visible(fullTranscript,expandedWork);
+        chatAdapter.replace(next);updateJumpRail();
+        for(int i=0;i<next.size();i++)if(next.get(i).key.equals(row.key)){
+            scroll.anchorAt(i,y[1]-list[1]-scroll.getPaddingTop());break;
+        }
     }
     private void applyRows(java.util.List<ChatRows.Row> rows){
         if(chatAdapter==null||currentThread==null)return;
-        java.util.List<ChatRows.Row> transcript=new java.util.ArrayList<>();for(ChatRows.Row row:rows)if(!"question".equals(row.type))transcript.add(row);rows=transcript;
+        // Leave the selected text in place while new snapshots arrive. Only
+        // the newest deferred snapshot is needed once the user is done.
+        if(displayedChat.equals(currentThread.optString("id"))&&scroll.selectingText()){
+            deferRows(rows);return;
+        }
+        // Retain an explicitly expanded action when a streaming turn completes.
+        for(ChatRows.Row row:rows)if(!row.children.isEmpty()&&!expandedWork.contains(row.key)){
+            for(ChatRows.Row child:row.children)if(expandedTools.contains(child.key)&&fullTranscript.stream().anyMatch(old->old.key.equals(child.key))){
+                expandedWork.add(row.key);break;
+            }
+        }
+        fullTranscript=rows;
+        rows=ChatRows.visible(fullTranscript,expandedWork);
         String chat=currentThread.optString("id");boolean switched=!chat.equals(displayedChat);
         if(!switched&&chatAdapter.matches(rows))return;
         int first=scroll.getFirstVisiblePosition();View firstView=scroll.getChildAt(0);int top=firstView==null?scroll.getPaddingTop():firstView.getTop();
@@ -597,8 +1186,15 @@ public final class MainActivity extends Activity {
         View last=scroll.getChildAt(scroll.getChildCount()-1);
         boolean bottom=switched||scroll.followingResize()||chatAdapter.getCount()==0||(scroll.getLastVisiblePosition()>=chatAdapter.getCount()-1&&(last==null||last.getBottom()<=scroll.getHeight()-scroll.getPaddingBottom()+dp(80)));
         displayedChat=chat;chatAdapter.replace(rows);updateJumpRail();
-        if(bottom){if(!rows.isEmpty())scroll.setSelection(rows.size()-1);}
-        else{int position=0;for(int i=0;i<rows.size();i++)if(rows.get(i).key.equals(anchor)){position=i;break;}scroll.setSelectionFromTop(position,top-scroll.getPaddingTop());}
+        if(bottom){if(!rows.isEmpty())scroll.toBottom();}
+        else{
+            int position=-1;
+            for(int i=0;i<rows.size();i++)if(rows.get(i).key.equals(anchor)){position=i;break;}
+            // A streaming item may just have moved into a completed work group.
+            if(position<0)for(int i=0;i<rows.size();i++)for(ChatRows.Row child:rows.get(i).children)
+                if(child.key.equals(anchor)){position=i;top=scroll.getPaddingTop();break;}
+            if(!rows.isEmpty())scroll.setSelectionFromTop(position>=0?position:Math.min(first,rows.size()-1),top-scroll.getPaddingTop());
+        }
     }
     private void updateLatestJump(){
         if(latestJump==null||scroll==null||chatAdapter==null)return;View last=scroll.getChildAt(scroll.getChildCount()-1);
@@ -607,9 +1203,13 @@ public final class MainActivity extends Activity {
     }
     private void jumpTo(String key){
         dismissRailPreview();
-        String lastUser="";for(int i=chatAdapter.getCount()-1;i>=0;i--)if("user".equals(chatAdapter.getItem(i).type)){lastUser=chatAdapter.getItem(i).key;break;}
-        if(key.equals(lastUser)){scroll.setSelection(Math.max(0,chatAdapter.getCount()-1));return;}
-        for(int i=0;i<chatAdapter.getCount();i++)if(chatAdapter.getItem(i).key.equals(key)){scroll.setSelectionFromTop(i,0);return;}
+        TranscriptListView page=scroll;String chat=displayedChat;
+        if(page.endTextSelection()){
+            page.postOnAnimation(()->{if(page==scroll&&chat.equals(displayedChat))jumpToRow(key);});
+        }else jumpToRow(key);
+    }
+    private void jumpToRow(String key){
+        for(int i=0;i<chatAdapter.getCount();i++)if(chatAdapter.getItem(i).key.equals(key)){scroll.anchorAt(i,0);return;}
         toast("这条记录已更新，请重新选择");
     }
     private void updateJumpRail(){
@@ -617,9 +1217,10 @@ public final class MainActivity extends Activity {
         java.util.List<ConversationRail.Entry> entries=new java.util.ArrayList<>();
         for(int i=0;i<chatAdapter.getCount();i++){
             ChatRows.Row row=chatAdapter.getItem(i);if(!"user".equals(row.type))continue;
-            String reply="";for(int j=i+1;j<chatAdapter.getCount();j++){ChatRows.Row next=chatAdapter.getItem(j);if("user".equals(next.type))break;if("message".equals(next.type)){reply=next.data.optString("text");break;}}
-            entries.add(new ConversationRail.Entry(row.key,ChatRows.displayText(row.data.optString("text")),reply,i));
+            String reply="";for(int j=i+1;j<chatAdapter.getCount();j++){ChatRows.Row next=chatAdapter.getItem(j);if("user".equals(next.type))break;if("message".equals(next.type)){reply=ChatRows.displayText(next.data.optString("text"));if(next.data.optBoolean("final"))break;}}
+            entries.add(new ConversationRail.Entry(row.key,ChatRows.navigationText(row.data),reply,i));
         }
+        jumpRail.setVisibility(entries.size()<3?View.GONE:View.VISIBLE);
         jumpRail.entries(java.util.Collections.unmodifiableList(entries));highlightJumpRail(scroll.getFirstVisiblePosition());
     }
     private void highlightJumpRail(int first){if(jumpRail!=null){View child=scroll.getChildAt(0);float fraction=child==null||child.getHeight()==0?0:Math.max(0,Math.min(1,(scroll.getPaddingTop()-child.getTop())/(float)child.getHeight()));jumpRail.activePosition(first+fraction);}}
@@ -640,31 +1241,57 @@ public final class MainActivity extends Activity {
             panel.measure(View.MeasureSpec.makeMeasureSpec(railPreview.getWidth(),View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(getResources().getDisplayMetrics().heightPixels,View.MeasureSpec.AT_MOST));
         }
         int[] railLocation=new int[2];jumpRail.getLocationInWindow(railLocation);int height=panel.getMeasuredHeight();
-        int left=Math.max(dp(8),railLocation[0]-railPreview.getWidth()-dp(8));int top=Math.max(railLocation[1],Math.min(railLocation[1]+jumpRail.getHeight()-height,(int)(railLocation[1]+y-height/2f)));
+        int left=Math.max(dp(8),railLocation[0]+jumpRail.visualLeft()-railPreview.getWidth()-dp(8));int top=Math.max(railLocation[1],Math.min(railLocation[1]+jumpRail.getHeight()-height,(int)(railLocation[1]+y-height/2f)));
         if(!railPreview.isShowing()){railPreview.setAnimationStyle(0);railPreview.showAtLocation(root,android.view.Gravity.TOP|android.view.Gravity.LEFT,left,top);panel.setAlpha(0);panel.animate().alpha(1).setDuration(100).start();}else railPreview.update(left,top,railPreview.getWidth(),height);
     }
     private void jumpDialog(){
         java.util.List<ChatRows.Row> users=new java.util.ArrayList<>();java.util.List<String> labels=new java.util.ArrayList<>();
         for(int i=0;i<chatAdapter.getCount();i++){ChatRows.Row row=chatAdapter.getItem(i);if("user".equals(row.type)){users.add(row);labels.add(users.size()+". "+ChatRows.navigationText(row.data));}}
         android.app.Dialog drawer=new android.app.Dialog(this);LinearLayout panel=vertical();panel.setPadding(dp(14),dp(12),dp(14),dp(12));panel.setBackgroundColor(background);panel.addView(toolbar("快捷定位 · 已加载记录",drawer::dismiss));
-        ListView list=new ListView(this);list.setDividerHeight(0);list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){public View getView(int position,View reused,android.view.ViewGroup parent){TextView view=(TextView)super.getView(position,reused,parent);view.setTextColor(foreground);view.setTextSize(14);view.setMaxLines(2);view.setEllipsize(android.text.TextUtils.TruncateAt.END);view.setPadding(dp(12),dp(14),dp(12),dp(14));return view;}});panel.addView(list,new LinearLayout.LayoutParams(-1,0,1));list.setOnItemClickListener((parent,view,position,id)->{jumpTo(users.get(position).key);drawer.dismiss();});drawer.setContentView(panel);android.view.Window window=drawer.getWindow();if(window!=null){window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(android.view.Gravity.RIGHT);window.setLayout((int)(getResources().getDisplayMetrics().widthPixels*.86),-1);}drawer.show();int active=0;for(int i=0;i<users.size();i++){for(int j=0;j<=scroll.getFirstVisiblePosition()&&j<chatAdapter.getCount();j++)if(chatAdapter.getItem(j).key.equals(users.get(i).key))active=i;}list.setSelection(active);if(window!=null)window.setLayout((int)(getResources().getDisplayMetrics().widthPixels*.86),-1);
+        ListView list=new ListView(this);list.setDividerHeight(0);list.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){public View getView(int position,View reused,android.view.ViewGroup parent){TextView view=(TextView)super.getView(position,reused,parent);view.setTypeface(TranscriptFont.body());view.setTextColor(foreground);view.setTextSize(14);view.setMaxLines(2);view.setEllipsize(android.text.TextUtils.TruncateAt.END);view.setPadding(dp(12),dp(14),dp(12),dp(14));return view;}});panel.addView(list,new LinearLayout.LayoutParams(-1,0,1));list.setOnItemClickListener((parent,view,position,id)->{jumpTo(users.get(position).key);drawer.dismiss();});drawer.setContentView(panel);android.view.Window window=drawer.getWindow();if(window!=null){window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(android.view.Gravity.RIGHT);window.setLayout((int)(getResources().getDisplayMetrics().widthPixels*.86),-1);}drawer.show();int active=0;for(int i=0;i<users.size();i++){for(int j=0;j<=scroll.getFirstVisiblePosition()&&j<chatAdapter.getCount();j++)if(chatAdapter.getItem(j).key.equals(users.get(i).key))active=i;}list.setSelection(active);if(window!=null)window.setLayout((int)(getResources().getDisplayMetrics().widthPixels*.86),-1);
+    }
+    private void refreshModelLabel(){
+        if(currentThread==null||api==null||modelChoice==null)return;
+        NextTurnModels.Choice choice=NextTurnModels.onStart(currentThread)?nextModels.get(modelCacheKey(api,selectedThreadId)):null;
+        String id=choice!=null?choice.model:currentThread.optString("model");
+        String level=choice!=null?choice.effort:currentThread.optString("reasoningEffort");
+        boolean enabled=modelChoice.isEnabled();
+        String name=id.isEmpty()?(enabled?"选择模型":"Codex"):ModelPresentation.name(id);
+        android.text.SpannableStringBuilder label=new android.text.SpannableStringBuilder();
+        if("priority".equals(currentThread.optString("serviceTier")))label.append("⚡ ");
+        label.append(name);
+        if(!level.isEmpty()){
+            int from=label.length();
+            label.append(" ").append(effortLabel(level));
+            int color="ultra".equals(level)||"persistent".equals(level)?(palette.dark?0xffcaa7ff:0xff7642bd):muted;
+            label.setSpan(new android.text.style.ForegroundColorSpan(color),from,label.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        if(enabled){
+            UiIcon arrow=new UiIcon("expand",muted);arrow.setBounds(0,0,dp(14),dp(14));
+            modelChoice.setCompoundDrawables(null,null,arrow,null);modelChoice.setCompoundDrawablePadding(dp(3));
+        }else modelChoice.setCompoundDrawables(null,null,null,null);
+        modelChoice.setText(label);
+        modelChoice.setContentDescription(enabled?"选择模型与思考强度":name+"，请在电脑上切换");
     }
     private String modelCacheKey(RemoteApi client,String threadId){return client.fingerprint+":"+threadId;}
     private void loadModels(boolean open){
-        if(api==null||currentThread==null||currentState==null||!currentState.optBoolean("online")||!currentThread.optBoolean("ready")){if(open)toast("连接电脑并等待聊天就绪后选择模型");return;}
+        if(api==null||!MobileState.unavailableReason(currentState,currentThread,false).isEmpty()||!MobileState.supports(currentThread,"model")){if(open)toast("当前无法切换模型，请在电脑上操作");return;}
         RemoteApi client=api;String threadId=currentThread.optString("id"),key=modelCacheKey(client,threadId);int epoch=generation;
         JSONObject cached=modelCache.get(key);if(cached!=null&&!currentThread.optString("model").isEmpty())try{cached.put("current",new JSONObject().put("model",currentThread.optString("model")).put("effort",currentThread.optString("reasoningEffort")).put("serviceTier",currentThread.optString("serviceTier","default")));}catch(Exception ignored){}
+        if(cached!=null&&NextTurnModels.onStart(currentThread)!=NextTurnModels.onStart(cached)){
+            modelCache.remove(key);modelCacheAt.remove(key);cached=null;
+        }
         if(open&&cached!=null){modelOpenWanted="";modelChoice.setAlpha(1);showModelMenu(cached.optJSONArray("models"),cached.optJSONObject("current"),threadId,client,epoch);open=false;}
         if(open){modelOpenWanted=key;modelChoice.setAlpha(.6f);}
         ModelLoad prior=modelLoading.get(key);if(prior!=null&&prior.client==client&&prior.epoch==epoch)return;
         long age=android.os.SystemClock.uptimeMillis()-modelCacheAt.getOrDefault(key,0L);
-        if(!open&&age<(cached==null?15000:60000))return;
+        if(!open&&modelCacheAt.containsKey(key)&&age<(cached==null?15000:60000))return;
         ModelLoad request=new ModelLoad(client,epoch);modelLoading.put(key,request);
         worker.execute(()->{try{
             JSONObject result=client.call("GET","/v1/models?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8"),null,null);
             runOnUiThread(()->{
                 if(modelLoading.get(key)==request)modelLoading.remove(key);if(isDestroyed()||client!=api||epoch!=generation)return;
-                JSONArray models=result.optJSONArray("models");if(models==null||models.length()==0){if(key.equals(modelOpenWanted)){modelOpenWanted="";modelChoice.setAlpha(1);toast("电脑未提供可选模型");}return;}
+                JSONArray models=result.optJSONArray("models");if(models==null||models.length()==0){modelCacheAt.put(key,android.os.SystemClock.uptimeMillis());if(key.equals(modelOpenWanted)){modelOpenWanted="";modelChoice.setAlpha(1);toast("电脑未提供可选模型");}return;}
                 if(modelCache.size()>=24&&!modelCache.containsKey(key)){String oldest=modelCache.keySet().iterator().next();modelCache.remove(oldest);modelCacheAt.remove(oldest);}
                 modelCache.put(key,result);modelCacheAt.put(key,android.os.SystemClock.uptimeMillis());
                 if(key.equals(modelOpenWanted)){modelOpenWanted="";modelChoice.setAlpha(1);if(threadId.equals(selectedThreadId))showModelMenu(models,result.optJSONObject("current"),threadId,client,epoch);}
@@ -673,14 +1300,27 @@ public final class MainActivity extends Activity {
     }
     private void modelDialog(){if(!isSending())loadModels(true);}
     private String effortLabel(String value){return ModelPresentation.effort(value);}
-    private PowerLabel powerText(String value,int size,int color){PowerLabel label=new PowerLabel(this);label.setText(value);label.setTextSize(size);label.setTextColor(color);label.setPadding(0,dp(7),0,dp(7));return label;}
-    private boolean modelContextValid(String threadId,RemoteApi client,int epoch){return !isDestroyed()&&client==api&&epoch==generation&&threadId.equals(selectedThreadId)&&currentState.optBoolean("online")&&currentThread!=null&&currentThread.optBoolean("ready");}
+    private boolean modelContextValid(String threadId,RemoteApi client,int epoch){return !isDestroyed()&&client==api&&epoch==generation&&threadId.equals(selectedThreadId)&&MobileState.unavailableReason(currentState,currentThread,false).isEmpty()&&MobileState.supports(currentThread,"model");}
     private void applyModel(JSONObject model,String effort,String threadId,RemoteApi client,int epoch){
         if(!modelContextValid(threadId,client,epoch)){toast("聊天或连接已变化，请重新打开模型设置");return;}if(isSending()){toast("正在提交，请稍候");return;}
         try{command(new JSONObject().put("op","model").put("model",model.getString("model")).put("effort",effort),false);}catch(Exception e){toast(error(e));}
     }
     private void dismissModelPopup(){if(modelPopup!=null){modelPopup.dismiss();modelPopup=null;}}
     private void showModelMenu(JSONArray models,JSONObject supplied,String threadId,RemoteApi client,int epoch){
+        if(!modelContextValid(threadId,client,epoch))return;
+        if(models==null||models.length()==0){toast("电脑未提供可选模型");return;}
+        if(NextTurnModels.onStart(currentThread)){
+            String key=modelCacheKey(client,threadId);
+            dismissModelPopup();
+            modelPopup=new NextTurnMenu(this,models,currentThread.optString("model"),
+                currentThread.optString("reasoningEffort"),currentThread.optString("serviceTier","default"),nextModels.get(key),choice->{
+                    if(!modelContextValid(threadId,client,epoch)||!NextTurnModels.onStart(currentThread)||isSending()){
+                        toast("聊天状态已变化，请重新选择");return;
+                    }
+                    nextModels.select(key,choice);refreshModelLabel();setButtons(currentThread.optBoolean("ready"));
+                }).show(modelChoice);
+            return;
+        }
         JSONObject selected=models.optJSONObject(0);for(int i=0;i<models.length();i++){JSONObject candidate=models.optJSONObject(i);if(supplied!=null&&candidate.optString("model").equals(supplied.optString("model")))selected=candidate;}
         final JSONObject model=selected;final JSONObject current=supplied==null?new JSONObject():supplied;
         JSONArray available=model.optJSONArray("efforts");if(available==null||available.length()==0){toast("此模型未提供思考强度");return;}
@@ -729,24 +1369,48 @@ public final class MainActivity extends Activity {
         }
         panel.addView(options,new LinearLayout.LayoutParams(-1,Math.min(dp(models.length()*36),(int)(getResources().getDisplayMetrics().heightPixels*.55))));menu[0]=AnchoredMenu.show(this,modelChoice,panel,dp(320),false);modelPopup=menu[0];
     }
-    private View questionCard(ChatRows.Row row){
-        JSONObject request=row.data;String threadId=currentThread.optString("id");RemoteApi client=api;int epoch=generation;
-        LinearLayout card=vertical();card.setPadding(dp(16),dp(14),dp(16),dp(14));card.setBackground(rounded(surface(35,35,35),18));
-        LinearLayout heading=new LinearLayout(this);heading.setGravity(android.view.Gravity.CENTER_VERTICAL);heading.addView(text("需要你的回复",13,muted),new LinearLayout.LayoutParams(0,-2,1));
-        if("async".equals(request.optString("kind"))){TextView hide=text("暂不回复",12,muted);hide.setTextIsSelectable(false);hide.setPadding(dp(12),dp(12),0,dp(12));heading.addView(hide);hide.setOnClickListener(v->{java.util.Set<String> keys=new java.util.LinkedHashSet<>(getSharedPreferences("dismissedQuestions",MODE_PRIVATE).getStringSet("keys",java.util.Collections.emptySet()));keys.add(questionDismissalKey(request));while(keys.size()>300)keys.remove(keys.iterator().next());getSharedPreferences("dismissedQuestions",MODE_PRIVATE).edit().putStringSet("keys",keys).apply();try{render(currentState);}catch(Exception ignored){}});}card.addView(heading);
-        JSONArray questions=request.optJSONArray("questions");java.util.Map<String,java.util.function.Supplier<String>> answers=new java.util.LinkedHashMap<>();
-        if(questions!=null)for(int i=0;i<questions.length();i++){
-            JSONObject q=questions.optJSONObject(i);String id=q.optString("id"),draftKey=threadId+":"+row.key+":"+id;card.addView(text((questions.length()>1?(i+1)+" / "+questions.length()+"  ":"")+q.optString("title"),16,foreground));
-            RadioGroup choices=new RadioGroup(this);JSONArray options=q.optJSONArray("options");EditText custom=new EditText(this);custom.setTextColor(foreground);custom.setHintTextColor(muted);custom.setTextSize(15);custom.setHint(options!=null&&options.length()>0?"其他，请填写":"输入回答");custom.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);if(q.optBoolean("isSecret"))custom.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            custom.setTag(row.key);custom.setFocusable(true);custom.setFocusableInTouchMode(true);
-            java.util.Map<Integer,String> values=new java.util.HashMap<>();String saved=(q.optBoolean("isSecret")?secretQuestionDrafts:questionDrafts).getOrDefault(draftKey,"");int selected=-1;
-            if(options!=null)for(int j=0;j<options.length();j++){JSONObject option=options.optJSONObject(j);RadioButton choice=new RadioButton(this);int viewId=View.generateViewId();choice.setId(viewId);String label=option.optString("label");choice.setText(label+(option.optString("description").isEmpty()?"":"\n"+option.optString("description")));choice.setTextColor(foreground);choice.setTextSize(14);choice.setPadding(0,dp(8),0,dp(8));values.put(viewId,label);choices.addView(choice);if(label.equals(saved)||(j==0&&saved.isEmpty()))selected=viewId;}
-            choices.check(selected);card.addView(choices);boolean free=values.isEmpty()||q.optBoolean("isOther");if(free){if(selected<0)custom.setText(saved);card.addView(custom);}
-            choices.setOnCheckedChangeListener((g,checked)->{if(checked!=-1){custom.setText("");if(!q.optBoolean("isSecret"))questionDrafts.put(draftKey,values.get(checked));}});
-            custom.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence t,int a,int c,int f){}public void onTextChanged(CharSequence t,int a,int before,int count){if(t.length()>0)choices.clearCheck();(q.optBoolean("isSecret")?secretQuestionDrafts:questionDrafts).put(draftKey,t.toString());}public void afterTextChanged(android.text.Editable e){}});
-            answers.put(id,()->choices.getCheckedRadioButtonId()!=-1?values.get(choices.getCheckedRadioButtonId()):custom.getText().toString());
+    private View questionCard(JSONObject request){
+        String scope=questionDismissalKey(request);
+        JSONArray fields=request.optJSONArray("questions");
+        QuestionAnswers saved=questionDrafts.get(scope);
+        if(saved==null||!saved.questions.toString().equals(fields.toString())){
+            saved=new QuestionAnswers(fields);
+            questionDrafts.put(scope,saved);
+            while(questionDrafts.size()>24)questionDrafts.remove(questionDrafts.keySet().iterator().next());
         }
-        Button submit=button(request.optBoolean("submitting")?"已提交 · 等待电脑确认":"提交回答");submit.setEnabled(!request.optBoolean("submitting"));submit.setOnClickListener(v->{if(isSending()){toast("正在提交，请稍候");return;}if(!threadId.equals(selectedThreadId)||client!=api||epoch!=generation){toast("聊天已切换，请重新打开问题");return;}try{JSONObject response=new JSONObject();for(java.util.Map.Entry<String,java.util.function.Supplier<String>> entry:answers.entrySet()){String value=entry.getValue().get();if(value==null||value.trim().isEmpty()){toast("请回答全部问题");return;}response.put(entry.getKey(),new JSONObject().put("answers",new JSONArray().put(value)));}submit.setEnabled(false);command(new JSONObject().put("op","answer").put("requestId",request.get("id")).put("turnId",request.get("turnId")).put("answers",response),false);}catch(Exception e){submit.setEnabled(true);toast(error(e));}});card.addView(submit);return card;
+        // A transient server-side submission may still fail. Only a confirmed
+        // local command may mark the retained draft as accepted.
+        if(request.optBoolean("submitting")&&!saved.accepted){
+            saved.clearSecrets();
+            saved=new QuestionAnswers(fields);
+            saved.accepted=true;
+        }
+        QuestionAnswers answers=saved;
+        boolean readOnly=!QuestionAnswers.canAnswer(currentThread,request);
+        android.content.SharedPreferences prefs=getSharedPreferences("dismissedQuestions",MODE_PRIVATE);
+        answers.collapsed=prefs.getStringSet("keys",java.util.Collections.emptySet()).contains(scope);
+        Runnable toggle="async".equals(request.optString("kind"))?()->{
+            if(!scope.equals(questionDismissalKey(request)))return;
+            java.util.Set<String> keys=new java.util.LinkedHashSet<>(prefs.getStringSet("keys",java.util.Collections.emptySet()));
+            if(answers.collapsed)keys.add(scope);else keys.remove(scope);
+            while(keys.size()>300)keys.remove(keys.iterator().next());
+            prefs.edit().putStringSet("keys",keys).apply();
+        }:null;
+        return new QuestionForm(this,answers,readOnly,toggle,card->{
+            if(isSending()){toast("正在提交，请稍候");return;}
+            if(answers.accepted||api==null||!scope.equals(questionDismissalKey(request))
+                ||!QuestionAnswers.canAnswer(currentThread,request)){toast("问题已变化，请检查聊天状态");return;}
+            try{
+                JSONObject payload=answers.payload(request);
+                card.submitting(true);
+                command(payload,false,()->{
+                    answers.accepted=true;answers.clearSecrets();card.submitting(false);
+                    if(scope.equals(questionDismissalKey(request))&&questionDrafts.get(scope)==answers){
+                        try{render(currentState);}catch(Exception e){toast(error(e));}
+                    }
+                },()->{answers.accepted=false;card.submitting(false);});
+            }catch(Exception e){card.submitting(false);toast(error(e));}
+        });
     }
     private String questionDismissalKey(JSONObject request){
         String key=(api==null?"":api.fingerprint)+":"+selectedThreadId+":"+request.optString("turnId")+":"+request.optString("id");
@@ -763,149 +1427,440 @@ public final class MainActivity extends Activity {
         public int getViewTypeCount(){return 2;}public int getItemViewType(int position){return "question".equals(getItem(position).type)?1:0;}
         public View getView(int position,View recycled,android.view.ViewGroup parent){
             ChatRows.Row row=getItem(position);LinearLayout wrapper=recycled instanceof LinearLayout?(LinearLayout)recycled:vertical();
-            String bound=row.key+":"+row.signature+":"+expandedTools.contains(row.key);
+            String bound=row.key+":"+row.signature+":"+expandedTools.contains(row.key)+":"+expandedWork.contains(row.key)+":"+collapsedImages.contains(row.key);
             if(bound.equals(wrapper.getTag()))return wrapper;
-            wrapper.removeAllViews();wrapper.setTag(bound);wrapper.setPadding(0,0,0,dp(6));
-            if("tools".equals(row.type))wrapper.addView(toolGroup(row));
+            wrapper.removeAllViews();wrapper.setTag(bound);wrapper.setPadding(0,0,0,0);
+            if("work".equals(row.type)){
+                wrapper.addView(conversation.disclosure("clock",ChatRows.workLabel(row.data),expandedWork.contains(row.key),v->toggleWork(row,v)));
+            }else if("tools".equals(row.type))wrapper.addView(toolGroup(row));
+            else if("gallery".equals(row.type)||"generated".equals(row.type))wrapper.addView(gallery(row));
             else if("user".equals(row.type)||"message".equals(row.type)){
-                wrapper.addView(bubble("user".equals(row.type)?(row.data.optString("text").isEmpty()?"":ChatRows.userText(row.data.optString("text"))):ChatRows.displayText(row.data.optString("text")),"user".equals(row.type),row.data.optJSONArray("files"),row.data.optString("delivery")));
+                wrapper.addView(conversation.message(row.data,"user".equals(row.type),currentThread.optString("id"),api));
             }
-            else if("activity".equals(row.type)){
-                LinearLayout activity=vertical();TextView label=text(row.data.optString("label","正在思考…"),13,muted);activity.addView(label);String summary=row.data.optString("summary");if(!summary.isEmpty())activity.addView(text(summary,13,muted));wrapper.addView(activity);
+            else if("activity".equals(row.type))wrapper.addView(conversation.activity(row.data));
+            else if("outcome".equals(row.type))wrapper.addView(text(row.data.optString("label"),14,muted));
+            else if("attention".equals(row.type)){
+                LinearLayout card=vertical();
+                card.setBackground(rounded(surface(35,35,35),16));
+                card.setPadding(dp(14),dp(8),dp(14),dp(8));
+                card.addView(text(row.data.optString("title","需要在电脑处理"),15,foreground));
+                card.addView(text(row.data.optString("message","请在电脑处理此请求"),13,muted));
+                wrapper.addView(card);
             }
-            else if("question".equals(row.type))wrapper.addView(questionCard(row));
             else if("approval".equals(row.type)){
                 JSONObject approval=row.data;String threadId=currentThread.optString("id");
                 Button reviewButton=button(approval.optBoolean("submitting")?"审批已提交 · 等待确认":"查看并处理"+("file".equals(approval.optString("kind"))?"文件审批":"命令审批"));reviewButton.setEnabled(!approval.optBoolean("submitting"));reviewButton.setOnClickListener(v->review(approval,threadId));wrapper.addView(reviewButton);
-            }else {TextView welcome=text("一起把想法变成现实\n发送任务，继续电脑上的工作。",20,foreground);welcome.setPadding(dp(8),dp(90),dp(8),dp(32));wrapper.addView(welcome);}
+            }else {TextView welcome=text(row.data.optBoolean("historyReady")?"今天想做什么？":"正在同步对话…",21,foreground);welcome.setGravity(android.view.Gravity.CENTER);welcome.setPadding(dp(8),dp(90),dp(8),dp(32));wrapper.addView(welcome);}
             return wrapper;
         }
     }
     private void toolText(LinearLayout parent,String label,String value){parent.addView(text(label,11,muted));TextView body=text(value,12,foreground);body.setTypeface(Typeface.MONOSPACE);body.setHorizontallyScrolling(true);HorizontalScrollView horizontal=new HorizontalScrollView(this);horizontal.addView(body);parent.addView(horizontal);}
-    private View bubble(String content, boolean user,JSONArray files,String delivery) {
-        LinearLayout card = vertical(); card.setPadding(dp(14),dp(8),dp(14),dp(10));
-        card.setBackground(rounded(user?surface(43,43,43):surface(27,27,27),20));
-        if(!content.isEmpty()){if(user) card.addView(text(content,16,foreground)); else MessageBody.add(this, card, content, foreground, muted);}
-        chatFiles.add(card,files,currentThread.optString("id"),api);
-        if(!delivery.isEmpty()){TextView state=text(delivery,11,muted);state.setGravity(android.view.Gravity.END);card.addView(state);}
-        LinearLayout wrapper=vertical();LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(user ? -2 : -1, -2); params.gravity = user ? android.view.Gravity.END : android.view.Gravity.START; params.setMargins(user ? dp(32) : 0,dp(10),user?0:dp(12),dp(10));wrapper.addView(card,params);return wrapper;
-    }
     private void review(JSONObject approval, String threadId) {
         try {
             String details = "命令：\n" + approval.optString("command", "") + "\n\n目录：" + approval.optString("cwd", "") + "\n\n原因：" + approval.optString("reason", "");
             if ("file".equals(approval.optString("kind"))) details = "文件变更：\n" + approval.getJSONArray("changes").toString(2);
-            TextView content = text(details, 14, foreground); content.setTypeface(Typeface.MONOSPACE); content.setPadding(dp(20), dp(10), dp(20), dp(10));
-            ScrollView detailsScroll = new ScrollView(this); detailsScroll.addView(content);
-            AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("桌面请求审批").setView(detailsScroll).setNeutralButton("稍后处理", null);
-            JSONArray decisions = approval.getJSONArray("decisions");
-            boolean hasDecline = decisions.toString().contains("\"decline\"");
-            for (int i = 0; i < decisions.length(); i++) {
-                String decision = decisions.getString(i);
-                android.content.DialogInterface.OnClickListener action = (d, w) -> { try { command(new JSONObject().put("op", "approve").put("threadId", threadId).put("turnId", approval.optString("turnId")).put("requestId", approval.get("id")).put("decision", decision), false); } catch (Exception e) { toast(error(e)); } };
-                if ("accept".equals(decision)) dialog.setPositiveButton("允许一次", action);
-                else if ("cancel".equals(decision)) { if (hasDecline) dialog.setNeutralButton("取消任务", action); else dialog.setNegativeButton("取消任务", action); }
-                else if ("decline".equals(decision)) dialog.setNegativeButton("拒绝", action);
+            TextView content=text(details,14,foreground);
+            content.setTypeface(Typeface.MONOSPACE);
+            content.setPadding(dp(14),dp(12),dp(14),dp(12));
+            content.setBackground(rounded(surface(50,50,50),14));
+            AppSheet dialog=new AppSheet(this,"桌面请求审批","shield").content(content);
+            RemoteApi origin=api;
+            JSONArray decisions=approval.getJSONArray("decisions");
+            for(int i=0;i<decisions.length();i++){
+                String decision=decisions.getString(i);
+                Runnable action=()->{
+                    if(api!=origin||!threadId.equals(selectedThreadId)||!pendingApproval(approval)){
+                        toast("这项审批已变化，请返回会话查看");return;
+                    }
+                    try{command(new JSONObject().put("op","approve").put("threadId",threadId)
+                        .put("turnId",approval.optString("turnId")).put("requestId",approval.get("id"))
+                        .put("decision",decision),false);}
+                    catch(Exception e){toast(error(e));}
+                };
+                if("accept".equals(decision))dialog.primary("允许一次",action);
+                else if("decline".equals(decision))dialog.secondary("拒绝",action);
+                else if("cancel".equals(decision))dialog.destructiveRow("stop","取消任务",null,action);
             }
-            dialog.show();
-        } catch (Exception e) { toast(error(e)); }
+            dialog.cancel("稍后处理").show();
+        }catch(Exception e){toast(error(e));}
     }
-    private void easyTierDialog() {
+    private boolean pendingApproval(JSONObject request){
+        JSONArray approvals=currentThread==null?null:currentThread.optJSONArray("approvals");
+        if(approvals==null||!selectedThreadId.equals(currentThread.optString("id")))return false;
+        for(int i=0;i<approvals.length();i++){
+            JSONObject pending=approvals.optJSONObject(i);
+            if(pending!=null&&!pending.optBoolean("submitting")&&request.has("id")
+                    &&request.optString("id").equals(pending.optString("id"))
+                    &&request.optString("turnId").equals(pending.optString("turnId")))return true;
+        }
+        return false;
+    }
+    private void easyTierDialog() { easyTierDialog(etTarget(),null,null); }
+
+    private void easyTierDialog(String target,PairingInfo initial,java.util.function.Consumer<String> afterSave) {
         try {
-            SecureSession settings = new SecureSession(this, "easytier"); JSONObject saved = settings.load();
-            if (saved == null) saved = new JSONObject();
-            android.app.Dialog dialog = new android.app.Dialog(this); LinearLayout page = panel(dialog, "EasyTier 组网");
-            page.setFocusableInTouchMode(true); page.requestFocus();
+            if(initial!=null)PairingPreview.checkTarget(initial,target);
+            JSONObject stored=storage.et(target);
+            boolean configured=stored!=null;
+            JSONObject saved=configured?stored:new JSONObject();
+            Dialog dialog=new Dialog(this);
+            LinearLayout page=panel(dialog,"EasyTier 组网");
+            Button help=icon("help","组网帮助与许可",false);
+            help.setOnClickListener(v->easyTierHelp());
+            ((LinearLayout)page.getChildAt(0)).addView(help,new LinearLayout.LayoutParams(dp(48),dp(48)));
+            page.setFocusableInTouchMode(true);
+            page.requestFocus();
+            fullWindow(dialog.getWindow());
             dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
-            ScrollView settingsScroll = new ScrollView(this); settingsScroll.setClipToPadding(false); settingsScroll.setPadding(0, 0, 0, dp(12));
-            LinearLayout form = vertical(); settingsScroll.addView(form); page.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-            LinearLayout statusCard = easyTierCard(form, "连接状态");
-            TextView networkStatus = text(EasyTierVpnService.state, 16, accent); statusCard.addView(networkStatus);
-            statusCard.addView(text("通过虚拟网络连接电脑，首次启动需允许 Android VPN。", 13, muted));
-            LinearLayout identityCard = easyTierCard(form, "网络身份");
-            identityCard.addView(text("与电脑填写相同的网络名称和密钥。密钥加密保存在本机。", 12, muted));
-            EditText name = field("网络名称"), secret = field("网络密钥"), cidr = field("手机虚拟 IPv4/前缀"), peers = field("节点地址，每行一个，例如 tcp://节点IP:11010");
-            name.setText(saved.optString("name")); secret.setText(saved.optString("secret")); cidr.setText(saved.optString(saved.optBoolean("dhcp")?"networkCidr":"cidr")); peers.setText(saved.optString("peers"));
-            secret.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            peers.setSingleLine(false); peers.setMinLines(2); peers.setMaxLines(4);
-            easyTierField(identityCard, "网络名称", name); easyTierField(identityCard, "网络密钥", secret);
-            LinearLayout addressCard = easyTierCard(form, "虚拟地址与节点");
-            android.widget.Switch dhcp = new android.widget.Switch(this); dhcp.setText("自动分配手机地址（DHCP）"); dhcp.setTextColor(foreground); dhcp.setChecked(saved.optBoolean("dhcp")); addressCard.addView(dhcp);
-            TextView addressLabel = text(dhcp.isChecked()?"电脑虚拟 IPv4 / 前缀（用于校验子网）":"手机虚拟 IPv4 / 前缀", 13, muted); addressCard.addView(addressLabel); addressCard.addView(cidr);
-            dhcp.setOnCheckedChangeListener((control, checked)->addressLabel.setText(checked?"电脑虚拟 IPv4 / 前缀（用于校验子网）":"手机虚拟 IPv4 / 前缀"));
-            addressCard.addView(text("扫码入网默认自动分配。仅路由电脑虚拟子网；关闭 DHCP 时需确保静态手机地址不重复。", 12, muted));
-            easyTierField(addressCard, "组网节点 · 每行一个", peers);
-            Button official = easyTierSecondary("添加官方公共节点"); addressCard.addView(official);
+            ScrollView settingsScroll=new ScrollView(this);
+            settingsScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+            settingsScroll.setPadding(0,0,0,dp(12));
+            settingsScroll.setClipToPadding(false);
+            LinearLayout form=vertical();
+            settingsScroll.addView(form);
+            page.addView(settingsScroll,new LinearLayout.LayoutParams(-1,0,1));
+
+            LinearLayout status=easyTierCard(form);
+            status.setOrientation(LinearLayout.HORIZONTAL);
+            status.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            ImageView desktop=new ImageView(this);
+            desktop.setImageDrawable(new UiIcon("desktop",accent));
+            desktop.setPadding(dp(11),dp(11),dp(11),dp(11));
+            desktop.setBackground(rounded(palette.dark?0xff29364c:0xffe1eaff,16));
+            status.addView(desktop,new LinearLayout.LayoutParams(dp(48),dp(48)));
+            LinearLayout details=vertical();
+            details.setPadding(dp(13),0,0,0);
+            TextView computer=text(target.isEmpty()?"新电脑":computerLabel(),18,foreground);
+            computer.setTextIsSelectable(false);
+            computer.setTypeface(TranscriptFont.body(),Typeface.BOLD);
+            computer.setPadding(0,0,0,dp(4));
+            computer.setMaxLines(2);
+            computer.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            details.addView(computer);
+            TextView networkStatus=text("",13,muted);
+            networkStatus.setTextIsSelectable(false);
+            networkStatus.setPadding(0,0,0,0);
+            details.addView(networkStatus);
+            status.addView(details,new LinearLayout.LayoutParams(0,-2,1));
+
+            LinearLayout imports=easyTierCard(form);
+            String scanHint="在电脑端选择「已有 EasyTier」→「入网并配对」生成二维码。"
+                +(target.isEmpty()?"扫码后回到配对页确认。":"");
+            TextView importHint=text(scanHint,13,muted);
+            importHint.setTextIsSelectable(false);
+            importHint.setPadding(0,0,0,dp(12));
+            imports.addView(importHint);
+            Button scan=easyTierAction("扫码导入组网配置","scan",!configured);
+            imports.addView(scan);
+            LinearLayout alternatives=new LinearLayout(this);
+            alternatives.setPadding(0,dp(8),0,0);
+            imports.addView(alternatives);
+            Button picture=easyTierAction("从图片识别","image",false);
+            Button paste=easyTierAction("粘贴配对信息","copy",false);
+            alternatives.addView(picture,new LinearLayout.LayoutParams(0,-2,1));
+            LinearLayout.LayoutParams right=new LinearLayout.LayoutParams(0,-2,1);
+            right.setMarginStart(dp(8));
+            alternatives.addView(paste,right);
+
+            LinearLayout editor=easyTierCard(form);
+            editor.setPadding(dp(16),dp(5),dp(16),dp(5));
+            TextView preview=text("",14,foreground);
+            preview.setTextIsSelectable(false);
+            preview.setPadding(0,dp(12),0,dp(6));
+            editor.addView(preview);
+            LinearLayout disclosure=new LinearLayout(this);
+            disclosure.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            disclosure.setMinimumHeight(dp(50));
+            disclosure.setFocusable(true);
+            ImageView edit=new ImageView(this);
+            edit.setImageDrawable(new UiIcon("settings",foreground));
+            disclosure.addView(edit,new LinearLayout.LayoutParams(dp(21),dp(21)));
+            TextView manual=text("",16,foreground);
+            manual.setTextIsSelectable(false);
+            manual.setPadding(dp(12),dp(8),dp(8),dp(8));
+            disclosure.addView(manual,new LinearLayout.LayoutParams(0,-2,1));
+            ImageView arrow=new ImageView(this);
+            arrow.setImageDrawable(new UiIcon("expand",muted));
+            disclosure.addView(arrow,new LinearLayout.LayoutParams(dp(18),dp(18)));
+            editor.addView(disclosure);
+            LinearLayout fields=vertical();
+            fields.setPadding(0,0,0,dp(12));
+            editor.addView(fields);
+            EditText name=field("与电脑一致"),secret=field("与电脑一致"),cidr=field("例如 10.90.0.2/24"),peers=field("每行一个，例如 tcp://节点IP:11010");
+            name.setText(saved.optString("name"));
+            secret.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            secret.setTypeface(TranscriptFont.body());
+            secret.setText(saved.optString("secret"));
+            cidr.setText(saved.optString(saved.optBoolean("dhcp")?"networkCidr":"cidr"));
+            peers.setSingleLine(false);
+            peers.setMinLines(2);
+            peers.setMaxLines(4);
+            peers.setText(saved.optString("peers"));
+            easyTierField(fields,"网络名称",name);
+            easyTierField(fields,"网络密钥",secret);
+            android.widget.Switch dhcp=new android.widget.Switch(this);
+            dhcp.setText("自动分配手机地址（DHCP）");
+            dhcp.setTypeface(TranscriptFont.body());
+            dhcp.setTextColor(foreground);
+            dhcp.setTextSize(14);
+            dhcp.setMinHeight(dp(52));
+            dhcp.setChecked(saved.optBoolean("dhcp"));
+            fields.addView(dhcp);
+            TextView addressLabel=easyTierField(fields,"",cidr);
+            easyTierField(fields,"组网节点",peers);
+            Button official=easyTierAction("添加官方公共节点","plus",false);
+            LinearLayout.LayoutParams nodeParams=new LinearLayout.LayoutParams(-1,-2);
+            nodeParams.topMargin=dp(12);
+            fields.addView(official,nodeParams);
+
+            // A single action bar stays reachable while reviewing or editing a long profile.
+            LinearLayout controls=new LinearLayout(this);
+            controls.setPadding(0,dp(8),0,0);
+            page.addView(controls);
+            Button saveOnly=easyTierAction("仅保存",null,false);
+            Button connect=easyTierAction("连接 EasyTier",null,true);
+            Button disconnect=easyTierAction("断开 EasyTier",null,false);
+            disconnect.setTextColor(palette.dark?0xffffa39e:0xffb3261e);
+            LinearLayout.LayoutParams left=new LinearLayout.LayoutParams(0,-2,1);
+            controls.addView(saveOnly,left);
+            controls.addView(connect,new LinearLayout.LayoutParams(0,-2,1.5f));
+            controls.addView(disconnect,new LinearLayout.LayoutParams(0,-2,1));
+            android.os.Handler updater=new android.os.Handler(getMainLooper());
+            class NetworkPage implements Runnable,android.text.TextWatcher {
+                PairingInfo imported;
+                boolean expanded,edited,locked;
+                void refresh(){
+                    boolean owner=EasyTierVpnService.belongsTo(target);
+                    boolean running=EasyTierVpnService.running;
+                    if(locked!=owner){
+                        locked=owner;
+                        importHint.setTextColor(muted);
+                        importHint.setText(owner?"断开 EasyTier 后可导入或修改配置。":scanHint);
+                        for(View input:new View[]{name,secret,cidr,dhcp,peers,official,scan,picture,paste}){
+                            input.setEnabled(!owner);
+                            input.setAlpha(owner?.5f:1f);
+                        }
+                    }
+                    boolean draft=imported!=null||edited;
+                    String state=EasyTierVpnService.statusFor(target);
+                    if(running&&!owner)state+="，请先切换到该电脑断开组网。";
+                    if(!running&&("未连接".equals(state)||"已断开".equals(state)))
+                        state=draft?"待确认 · 尚未保存":configured?"已保存配置 · 未连接":"尚未配置";
+                    if(!state.contentEquals(networkStatus.getText()))networkStatus.setText(state);
+                    networkStatus.setTextColor(owner&&state.startsWith("虚拟接口")?
+                        (palette.dark?0xff72d5a9:0xff177b54):muted);
+                    preview.setVisibility(imported==null?View.GONE:View.VISIBLE);
+                    String title=expanded?"收起组网参数":owner?"查看组网参数":imported!=null?"核对组网参数":
+                        configured?"查看或修改配置":"手动配置";
+                    if(!title.contentEquals(manual.getText()))manual.setText(title);
+                    fields.setVisibility(expanded?View.VISIBLE:View.GONE);
+                    arrow.setRotation(expanded?180:0);
+                    boolean ready=configured||draft||expanded;
+                    boolean canConnect=ready&&!running&&initial==null;
+                    boolean canSave=!owner&&ready&&(draft||!configured||target.isEmpty());
+                    disconnect.setVisibility(owner?View.VISIBLE:View.GONE);
+                    connect.setVisibility(canConnect?View.VISIBLE:View.GONE);
+                    saveOnly.setVisibility(canSave?View.VISIBLE:View.GONE);
+                    controls.setVisibility(owner||canConnect||canSave?View.VISIBLE:View.GONE);
+                    int gap=canConnect?dp(10):0;
+                    if(left.getMarginEnd()!=gap){left.setMarginEnd(gap);saveOnly.requestLayout();}
+                    String action=draft||!configured?"保存并连接":"连接 EasyTier";
+                    if(!action.contentEquals(connect.getText()))connect.setText(action);
+                    String saveLabel=canConnect?"仅保存":"保存组网配置";
+                    if(!saveLabel.contentEquals(saveOnly.getText()))saveOnly.setText(saveLabel);
+                }
+                @Override public void run(){
+                    refresh();
+                    if(dialog.isShowing())updater.postDelayed(this,1000);
+                }
+                void changed(){
+                    if(edited)return;
+                    edited=true;
+                    if(imported!=null)preview.setText("已修改导入的配置，保存前请核对参数。");
+                    refresh();
+                }
+                @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                @Override public void onTextChanged(CharSequence s,int start,int before,int count){}
+                @Override public void afterTextChanged(android.text.Editable value){changed();}
+            }
+            NetworkPage ui=new NetworkPage();
+            disclosure.setOnClickListener(v->{
+                ui.expanded=!ui.expanded;
+                if(!ui.expanded){
+                    page.requestFocus();
+                    getSystemService(android.view.inputmethod.InputMethodManager.class)
+                        .hideSoftInputFromWindow(page.getWindowToken(),0);
+                }
+                ui.refresh();
+            });
+            for(EditText input:new EditText[]{name,secret,cidr,peers})input.addTextChangedListener(ui);
+            Runnable updateLabel=()->addressLabel.setText(dhcp.isChecked()?"电脑虚拟 IPv4 / 前缀（校验子网）":"手机虚拟 IPv4 / 前缀（请勿与电脑重复）");
+            updateLabel.run();
+            dhcp.setOnCheckedChangeListener((control,checked)->{updateLabel.run();ui.changed();});
+            // The scan populates an editable preview only. The current computer,
+            // its pinned session and the Android VPN stay untouched until Save.
+            java.util.function.Consumer<PairingInfo> fill=info->{
+                try {
+                    PairingPreview.checkTarget(info,target);
+                    if(!target.equals(currentKey()))throw new Exception("电脑已切换，请重新扫码");
+                    JSONObject et=info.easytier;
+                    name.setText(et.getString("name"));
+                    secret.setText(et.getString("secret"));
+                    dhcp.setChecked(et.optBoolean("dhcp"));
+                    cidr.setText(et.getString(dhcp.isChecked()?"networkCidr":"cidr"));
+                    peers.setText(et.getString("peers"));
+                    ui.imported=info;
+                    ui.edited=false;
+                    ui.expanded=false;
+                    importHint.setTextColor(muted);
+                    importHint.setText(scanHint);
+                    preview.setText(PairingPreview.describe(info)+"\n尚未保存。仅保存不会切换当前连接。");
+                    ui.refresh();
+                    settingsScroll.post(()->settingsScroll.scrollTo(0,0));
+                }catch(Exception e){toast(error(e));}
+            };
+            java.util.function.Consumer<String> receive=value->{
+                if(!dialog.isShowing())return;
+                try{
+                    PairingInfo info=PairingInfo.parseEasyTier(value,System.currentTimeMillis());
+                    PairingPreview.checkTarget(info,target);
+                    if(target.isEmpty()){
+                        if(!connectionGuideVisible||pairingInput==null)throw new Exception("请从添加电脑页重新扫码");
+                        dialog.dismiss();
+                        pairingInput.accept(value);
+                    }else fill.accept(info);
+                }catch(Exception e){
+                    // Keep the previous unsaved draft and its label together.
+                    if(ui.imported==null){importHint.setTextColor(foreground);importHint.setText(error(e));}
+                    else new AppSheet(this,"未替换已有预览","warning").message(error(e)).primary("知道了",null).show();
+                }
+            };
+            etImportInput=receive;
+            scan.setOnClickListener(v->scanForNetwork(target,false));
+            picture.setOnClickListener(v->scanForNetwork(target,true));
+            paste.setOnClickListener(v->{String value=clipboardPairing();if(value!=null)receive.accept(value);});
+            if(initial!=null)fill.accept(initial);
             official.setOnClickListener(v -> {
                 String node = "tcp://public.easytier.cn:11010", current = peers.getText().toString().trim();
                 for (String entry : current.split("\\r?\\n")) if (node.equals(entry.trim())) { toast("已包含官方公共节点"); return; }
                 peers.setText(current.isEmpty() ? node : current + "\n" + node); toast("已填入，保存后生效");
             });
-            addressCard.addView(text("公共节点用于发现和中转，可保留自己的节点。公共节点负载和可用性可能变化。", 12, muted));
-            Button connect = button("保存并连接"), saveOnly = easyTierSecondary("仅保存配置"), disconnect = easyTierSecondary("断开 EasyTier");
-            form.addView(connect); form.addView(saveOnly); form.addView(disconnect);
-            LinearLayout helpCard = easyTierCard(form, "使用帮助");
-            helpCard.addView(text("1. 手机与电脑使用相同的网络名称、密钥和可达节点。\n2. 启用 DHCP 自动分配手机地址，再保存并连接。\n3. 返回主页选择 EasyTier，通过电脑虚拟 IP 连接。", 13, muted));
-            settingRow(helpCard, "官方使用说明", "打开 EasyTier 快速组网文档 ↗", () -> openEasyTierHelp("https://www.easytier.cn/guide/network/quick-networking.html"));
-            settingRow(helpCard, "官方节点说明", "查看共享节点的使用方式 ↗", () -> openEasyTierHelp("https://doc.easytier.cn/guide/network/fast-networking.html"));
-            Button licenses = easyTierSecondary("来源与开源许可"); helpCard.addView(licenses); licenses.setOnClickListener(view -> {
-                try (java.io.InputStream stream = getAssets().open("easytier-NOTICES.txt")) {
-                    java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(); byte[] bytes = new byte[8192]; int read;
-                    while ((read = stream.read(bytes)) != -1) buffer.write(bytes, 0, read);
-                    TextView content = text("此预览使用 Moonlight V+ 仓库固定提交中的 EasyTier ARM64 原生库，未修改其二进制。\nhttps://github.com/qiin2333/moonlight-vplus/tree/799f50d6e7bd288cd69fe6df2081c9d9502c45b4\n\nEasyTier 上游：https://github.com/EasyTier/EasyTier\n\n" + buffer.toString("UTF-8"), 12, foreground);
-                    android.app.Dialog licenseDialog = new android.app.Dialog(this); LinearLayout licensePage = panel(licenseDialog, "来源与开源许可");
-                    ScrollView notice = new ScrollView(this); notice.addView(content); licensePage.addView(notice, new LinearLayout.LayoutParams(-1, 0, 1));
-                    licenseDialog.show(); licenseDialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent); licenseDialog.getWindow().setLayout(-1, -1);
-                } catch (Exception e) { toast("无法读取许可文件"); }
-            });
-                View.OnClickListener save = view -> {
-                    try {
-                        if (EasyTierVpnService.running) throw new Exception("请先断开 EasyTier，再修改配置或重连");
-                        new EasyTierProfile(name.getText().toString(), secret.getText().toString(), cidr.getText().toString(), peers.getText().toString(), dhcp.isChecked());
-                        settings.save(new JSONObject().put("name", name.getText().toString()).put("secret", secret.getText().toString()).put(dhcp.isChecked()?"networkCidr":"cidr", cidr.getText().toString()).put("dhcp",dhcp.isChecked()).put("peers", peers.getText().toString()));
-                        boolean shouldConnect = view == connect;
-                        dialog.dismiss();
-                        if (shouldConnect) {
-                            if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 201);
-                            else prepareEasyTier();
-                        } else toast("组网配置已加密保存");
-                    } catch (Exception e) { toast(error(e)); }
-                };
-                connect.setOnClickListener(save);
-                saveOnly.setOnClickListener(save);
-                disconnect.setOnClickListener(view -> {
-                    if (EasyTierVpnService.running) EasyTierVpnService.disconnect(this);
+            View.OnClickListener save = view -> {
+                try {
+                    if (EasyTierVpnService.belongsTo(target) || (view==connect && EasyTierVpnService.running)) throw new Exception("请先断开正在使用的 EasyTier");
+                    if(!target.isEmpty()&&!target.equals(currentKey()))throw new Exception("当前电脑已变更，请重新打开组网设置");
+                    boolean shouldConnect=view==connect;
+                    if(shouldConnect&&otherVpnInUse())throw new Exception("已有其他 VPN 在运行。可先仅保存配置，稍后再连接。");
+                    EasyTierProfile profile=new EasyTierProfile(name.getText().toString(),secret.getText().toString(),cidr.getText().toString(),peers.getText().toString(),dhcp.isChecked());
+                    JSONObject network=new JSONObject().put("name",profile.name).put("secret",profile.secret)
+                        .put(profile.dhcp?"networkCidr":"cidr",profile.address+"/"+profile.prefix)
+                        .put("dhcp",profile.dhcp).put("peers",profile.peers);
+                    PairingInfo source=ui.imported;
+                    if(source!=null)storage.saveImportedEt(target,source,network);
+                    else if(!configured||ui.edited)storage.saveEt(target,network);
+                    if(target.isEmpty())draftEtSelected=true;
+                    if(shouldConnect)vpnTarget=target;
                     dialog.dismiss();
-                });
-            android.os.Handler updater = new android.os.Handler(getMainLooper());
-            Runnable refresh = new Runnable() { public void run() {
-                networkStatus.setText(EasyTierVpnService.state); boolean editable = !EasyTierVpnService.running;
-                for (View input : new View[] { name, secret, cidr, dhcp, peers, official, connect, saveOnly }) { input.setEnabled(editable); input.setAlpha(editable ? 1f : .45f); }
-                disconnect.setVisibility(editable ? View.GONE : View.VISIBLE);
-                if (dialog.isShowing()) updater.postDelayed(this, 1000);
-            } };
-            dialog.setOnDismissListener(ignored -> updater.removeCallbacks(refresh)); dialog.show();
-            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent); dialog.getWindow().setLayout(-1, -1); updater.post(refresh);
+                    if(afterSave!=null)afterSave.accept(source==null?null:source.address);
+                    if (shouldConnect) {
+                        if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 201);
+                        else prepareEasyTier();
+                    } else toast(source==null?"组网配置已加密保存":"已保存组网配置和电脑虚拟地址，当前连接未切换");
+                } catch (java.net.URISyntaxException e) {
+                    ui.expanded=true;ui.refresh();toast("请检查 EasyTier 节点地址格式");
+                } catch (Exception e) { toast(error(e)); }
+            };
+            connect.setOnClickListener(save);
+            saveOnly.setOnClickListener(save);
+            disconnect.setOnClickListener(v->{
+                if(EasyTierVpnService.belongsTo(target))EasyTierVpnService.disconnect(this);
+                if(ui.imported==null&&!ui.edited)dialog.dismiss();
+                else ui.refresh();
+            });
+            dialog.setOnDismissListener(ignored->{
+                updater.removeCallbacks(ui);
+                if(etImportInput==receive)etImportInput=null;
+            });
+            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+            dialog.show();
+            dialog.getWindow().setLayout(-1,-1);
+            ui.run();
         } catch (Exception e) { toast("无法读取组网配置，请重装或检查手机密钥存储"); }
     }
-    private LinearLayout easyTierCard(LinearLayout parent, String title) {
-        LinearLayout card = vertical(); card.setPadding(dp(16), dp(10), dp(16), dp(16)); card.setBackground(rounded(surface(31,31,31), 20));
-        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2); spacing.topMargin = dp(12); parent.addView(card, spacing);
-        TextView heading = text(title, 15, foreground); heading.setTypeface(null, Typeface.BOLD); heading.setTextIsSelectable(false); card.addView(heading); return card;
+    private LinearLayout easyTierCard(LinearLayout parent) {
+        LinearLayout card=vertical();
+        card.setPadding(dp(16),dp(16),dp(16),dp(16));
+        card.setBackground(rounded(palette.dark?0xff252525:0xfff5f5f7,19));
+        LinearLayout.LayoutParams spacing=new LinearLayout.LayoutParams(-1,-2);
+        spacing.topMargin=dp(12);
+        parent.addView(card,spacing);
+        return card;
     }
-    private void easyTierField(LinearLayout parent, String label, EditText input) {
-        TextView heading = text(label, 13, muted); heading.setTextIsSelectable(false); parent.addView(heading);
-        input.setBackground(rounded(surface(43,43,43), 12)); input.setPadding(dp(14), dp(13), dp(14), dp(13)); parent.addView(input);
-        heading.setLabelFor(View.generateViewId()); input.setId(heading.getLabelFor());
+    private TextView easyTierField(LinearLayout parent,String label,EditText input) {
+        TextView heading=text(label,13,muted);
+        heading.setTextIsSelectable(false);
+        heading.setPadding(0,dp(10),0,0);
+        input.setId(View.generateViewId());
+        heading.setLabelFor(input.getId());
+        parent.addView(heading);
+        input.setBackgroundTintList(null);
+        input.setBackground(rounded(palette.dark?0xff353535:0xffffffff,14));
+        input.setPadding(dp(14),dp(12),dp(14),dp(12));
+        input.setMinHeight(dp(48));
+        parent.addView(input);
+        return heading;
+    }
+    private Button easyTierAction(String title,String glyph,boolean primary){
+        Button action=button(title);
+        int ink=primary?background:foreground;
+        int fill=primary?foreground:palette.dark?0xff373737:0xffe6e6ea;
+        action.setBackgroundTintList(null);
+        action.setStateListAnimator(null);
+        action.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(palette.dark?0x33ffffff:0x24000000),
+            rounded(fill,24),rounded(Color.WHITE,24)));
+        action.setTextColor(ink);
+        action.setTextSize(15);
+        action.setTypeface(TranscriptFont.body(),primary?Typeface.BOLD:Typeface.NORMAL);
+        action.setPadding(dp(8),dp(11),dp(8),dp(11));
+        action.setMinHeight(dp(48));
+        action.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));
+        if(glyph!=null){
+            UiIcon image=new UiIcon(glyph,ink);
+            image.setBounds(0,0,dp(18),dp(18));
+            android.text.SpannableString label=new android.text.SpannableString("\uFFFC  "+title);
+            label.setSpan(new android.text.style.ImageSpan(image,android.text.style.DynamicDrawableSpan.ALIGN_BOTTOM),0,1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            action.setText(label);
+            action.setContentDescription(title);
+        }
+        return action;
+    }
+    private void easyTierHelp(){
+        new AppSheet(this,"EasyTier 组网帮助","help")
+            .message("在电脑端生成「入网并配对」二维码，手机扫码后核对配置。仅保存不会切换当前连接。")
+            .message("连接时需要允许本应用创建 VPN。手机只接管虚拟子网，组网就绪后在「连接方式」中验证电脑的 EasyTier 地址。")
+            .message("手动配置时，网络名称和密钥应与电脑一致。推荐自动分配手机地址。公共节点用于发现和中转。")
+            .row("external","快速组网指南",null,()->openEasyTierHelp("https://www.easytier.cn/guide/network/quick-networking.html"))
+            .row("external","官方节点说明",null,()->openEasyTierHelp("https://doc.easytier.cn/guide/network/fast-networking.html"))
+            .row("info","来源与开源许可",null,this::easyTierLicenses).show();
+    }
+    private void easyTierLicenses(){
+        try (java.io.InputStream stream = getAssets().open("easytier-NOTICES.txt")) {
+            java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(); byte[] bytes = new byte[8192]; int read;
+            while ((read = stream.read(bytes)) != -1) buffer.write(bytes, 0, read);
+            TextView content = text("此预览使用 Moonlight V+ 仓库固定提交中的 EasyTier ARM64 原生库，未修改其二进制。\nhttps://github.com/qiin2333/moonlight-vplus/tree/799f50d6e7bd288cd69fe6df2081c9d9502c45b4\n\nEasyTier 上游：https://github.com/EasyTier/EasyTier\n\n" + buffer.toString("UTF-8"), 12, foreground);
+            android.app.Dialog licenseDialog = new android.app.Dialog(this); LinearLayout licensePage = panel(licenseDialog, "来源与开源许可");
+            ScrollView notice = new ScrollView(this); notice.addView(content); licensePage.addView(notice, new LinearLayout.LayoutParams(-1, 0, 1));
+            fullWindow(licenseDialog.getWindow());
+            licenseDialog.show(); licenseDialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent); licenseDialog.getWindow().setLayout(-1, -1);
+        } catch (Exception e) { toast("无法读取许可文件"); }
     }
     private Button easyTierSecondary(String label) {
         Button control = button(label); control.setBackground(rounded(surface(46,46,46), 16)); control.setTextColor(foreground); return control;
     }
-    private void openEasyTierHelp(String url) {
-        try { startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))); }
-        catch (android.content.ActivityNotFoundException e) { toast("未找到可打开文档的浏览器"); }
-    }
+    private void openEasyTierHelp(String url){MessageBody.webLink(this,url);}
     private void startEasyTier() {
-        try { startForegroundService(new android.content.Intent(this, EasyTierVpnService.class));getPreferences(MODE_PRIVATE).edit().putString("networkMode","easytier").apply(); toast("正在启动，请在 EasyTier 设置中查看状态"); }
+        try { if(!vpnTarget.equals(etTarget()))return; EasyTierVpnService.start(this,vpnTarget); toast("正在启动，请在 EasyTier 设置中查看状态"); }
         catch (Exception e) { toast("系统未允许启动 VPN 服务，请保持 App 在前台重试"); }
     }
     private void prepareEasyTier() {
@@ -914,24 +1869,40 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if(request==207){if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)openVoiceInput();else if(!shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO))microphoneSettings();else toast("未开启麦克风权限，可继续键盘输入，长按可重试");return;}
+        if(request==207){if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)openVoiceInput();else if(!shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO))microphoneSettings();else toast("未开启麦克风权限，可继续键盘输入，点麦克风可重试");return;}
         if (request == 201) prepareEasyTier();
     }
     @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if(request==ComposerTools.REQUEST){tools.result(currentKey(),result==RESULT_OK?data:null);return;}
         if(chatFiles.saveResult(request,result,data))return;
         if(appUpdates!=null&&appUpdates.activityResult(request))return;
+        if(request==SCAN_NETWORK){
+            String target=scanningForEt;scanningForEt=null;
+            if(result!=RESULT_OK || data==null || target==null)return;
+            String value=data.getStringExtra("pairing");
+            if(etImportInput!=null)etImportInput.accept(value);
+            else try{
+                // Android may recreate the calling activity during scanning.
+                PairingInfo info=PairingInfo.parseEasyTier(value,System.currentTimeMillis());
+                PairingPreview.checkTarget(info,target);
+                if(target.isEmpty()&&connectionGuideVisible&&pairingInput!=null)pairingInput.accept(value);
+                else if(!target.isEmpty()&&target.equals(currentKey()))easyTierDialog(target,info,null);
+                else toast("当前电脑已变更，请重新扫码");
+            }catch(Exception e){toast(error(e));}
+            return;
+        }
         if(request==204){if(result==RESULT_OK&&data!=null&&pairingInput!=null)pairingInput.accept(data.getStringExtra("pairing"));return;}
         if(request==205){if(result==RESULT_OK)PairingCoordinator.start(this);else PairingCoordinator.permissionDenied(this);refreshPairingUi();return;}
         if(request==202){java.util.function.Consumer<Boolean> callback=switchVpnPermission;switchVpnPermission=null;if(callback!=null)callback.accept(result==RESULT_OK);return;}
-        if(request==206){restoreVpnPermission=false;if(result==RESULT_OK)startForegroundService(new android.content.Intent(this,EasyTierVpnService.class));else toast("VPN 未授权，可在 EasyTier 设置中重新连接");return;}
+        if(request==206){restoreVpnPermission=false;if(result==RESULT_OK && api!=null && "easytier".equals(modeForComputer))EasyTierVpnService.start(this,currentKey());else toast("VPN 未授权，可在 EasyTier 设置中重新连接");return;}
         if (request == 200) { if (result == RESULT_OK) startEasyTier(); else toast("未授予 VPN 权限"); }
     }
     private void beginPolling() { beginPolling(false); }
     private void beginPolling(boolean refresh) {
-        if (api == null) return;
+        if (api == null || switchingComputer || connectionGuideVisible) return;
         try {
-            android.content.Intent intent = new android.content.Intent(this, SessionService.class);
+            android.content.Intent intent = new android.content.Intent(this, SessionService.class).putExtra("computer",api.fingerprint);
             if (refresh) intent.setAction("refresh");
             if (!selectedThreadId.isEmpty()) intent.putExtra("threadId", selectedThreadId);
             startForegroundService(intent);
@@ -943,31 +1914,55 @@ public final class MainActivity extends Activity {
         } catch (Exception error) { status.setText("后台同步启动失败，请重新打开 App：" + error.getMessage()); }
     }
     private void chooseChat() {
-        if (currentState == null) { toast("尚无聊天列表，请先连接电脑"); return; }
+        if (currentState == null) { computersDialog(); return; }
         try {
             java.util.List<JSONObject> rows=ChatCatalog.rows(currentState);
-            android.app.Dialog drawer = new android.app.Dialog(this); LinearLayout panel = panel(drawer,"会话");
-            LinearLayout searchBar=new LinearLayout(this);searchBar.setGravity(android.view.Gravity.CENTER_VERTICAL);searchBar.setPadding(dp(14),0,dp(14),0);searchBar.setBackground(rounded(surface(38,38,38),24));
+            android.app.Dialog drawer = new android.app.Dialog(this); LinearLayout panel = panel(drawer,"Codex");
+            panel.setBackgroundColor(palette.dark?0xff202020:0xfffafafa);
+            LinearLayout searchBar=new LinearLayout(this);searchBar.setGravity(android.view.Gravity.CENTER_VERTICAL);searchBar.setPadding(dp(14),0,dp(14),0);searchBar.setBackground(rounded(palette.dark?0xff2d2d2d:0xffededed,13));
             ImageView searchIcon=new ImageView(this);searchIcon.setImageDrawable(new UiIcon("search",muted));searchBar.addView(searchIcon,new LinearLayout.LayoutParams(dp(20),dp(20)));searchIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             EditText search = field("搜索会话");search.setBackgroundColor(Color.TRANSPARENT);search.setPadding(dp(10),dp(12),0,dp(12));search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);searchBar.addView(search,new LinearLayout.LayoutParams(0,dp(48),1));
             LinearLayout.LayoutParams searchSpacing=new LinearLayout.LayoutParams(-1,dp(48));searchSpacing.topMargin=dp(8);searchSpacing.bottomMargin=dp(12);panel.addView(searchBar,searchSpacing);
             ChatFolders folders=new ChatFolders(this,rows,api==null?"":api.fingerprint,selectedThreadId,id->{
+                // A directory refresh can finish between binding and tapping a row.
+                JSONObject latest=SessionService.latest;
+                if(latest==null||!currentKey().equals(latest.optString("computer")))latest=currentState;
+                if(!ChatCatalog.canOpen(latest,id)){toast("此会话已不在电脑列表中");return;}
                 drafts.put(selectedThreadId,composer.getText().toString());selectedThreadId=id;composer.setText(drafts.containsKey(id)?drafts.get(id):"");
                 try{render(currentState);}catch(Exception ignored){}beginPolling();drawer.dismiss();
             },id->{drawer.dismiss();createProjectChat(id);});panel.addView(folders,new LinearLayout.LayoutParams(-1,0,1));
             search.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int start,int before,int count){folders.query(s.toString());}public void afterTextChanged(android.text.Editable e){}});
-            settingRow(panel,"设置","电脑连接、EasyTier 与通知",()->{drawer.dismiss();settingsPage();});
-            drawer.show(); drawer.getWindow().setBackgroundDrawableResource(android.R.color.transparent); drawer.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(28),dp(400)),-1); drawer.getWindow().setGravity(android.view.Gravity.START);
+            View rule=new View(this);rule.setBackgroundColor(palette.dark?0xff353535:0xffe5e5e5);panel.addView(rule,new LinearLayout.LayoutParams(-1,dp(1)));
+            LinearLayout footer=new LinearLayout(this);footer.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            TextView pc=text(computerLabel(),15,foreground);pc.setTextIsSelectable(false);pc.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            pc.setContentDescription("电脑，切换或添加电脑");pc.setSingleLine(true);pc.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            pc.setPadding(dp(10),0,dp(8),0);
+            UiIcon desktop=new UiIcon("desktop",muted);desktop.setBounds(0,0,dp(20),dp(20));
+            pc.setCompoundDrawables(desktop,null,null,null);pc.setCompoundDrawablePadding(dp(12));
+            pc.setOnClickListener(v->{drawer.dismiss();computersDialog();});footer.addView(pc,new LinearLayout.LayoutParams(0,dp(56),1));
+            Button settings=icon("settings","设置",false);settings.setOnClickListener(v->{drawer.dismiss();settingsPage();});
+            footer.addView(settings,new LinearLayout.LayoutParams(dp(46),dp(46)));panel.addView(footer);
+            drawer.show();
+            android.view.Window window=drawer.getWindow();
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            int width=android.os.Build.VERSION.SDK_INT>=30
+                ?getWindowManager().getCurrentWindowMetrics().getBounds().width()
+                :getResources().getDisplayMetrics().widthPixels;
+            boolean compact=width<dp(600);
+            if(compact){fullWindow(window);window.setDimAmount(0);}
+            window.setLayout(compact?-1:dp(400),-1);
+            window.setGravity(android.view.Gravity.START);
         } catch (Exception error) { toast("聊天列表读取失败"); }
     }
     private LinearLayout panel(android.app.Dialog dialog,String title) {
         LinearLayout page=vertical();page.setPadding(dp(16),dp(16),dp(16),dp(12));page.setBackgroundColor(background); page.setFitsSystemWindows(true);
-        page.setOnApplyWindowInsetsListener((v,insets)->{if(android.os.Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime());v.setPadding(dp(16)+bars.left,dp(8)+bars.top,dp(16)+bars.right,dp(12)+bars.bottom);}return insets;});
+        page.setOnApplyWindowInsetsListener((v,insets)->{if(android.os.Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.ime()|android.view.WindowInsets.Type.displayCutout());v.setPadding(dp(16)+bars.left,dp(8)+bars.top,dp(16)+bars.right,dp(12)+bars.bottom);}return insets;});
         page.addView(toolbar(title,dialog::dismiss));dialog.setContentView(page);dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);return page;
     }
     private boolean creatingChat;
     private void createProjectChat(String base){
         if(creatingChat)return;if(api==null||currentState==null||!currentState.optBoolean("online")){toast("请先连接电脑");return;}
+        if(!MobileState.canCreateThreads(currentState)){toast("当前连接不支持新建聊天，请在电脑上创建");return;}
         creatingChat=true;RemoteApi original=api;String operation=UUID.randomUUID().toString();toast("正在创建新聊天…");
         worker.execute(()->{RemoteApi channel=original.readChannel();try{JSONObject response=channel.call("POST","/v1/threads/new",new JSONObject().put("baseThreadId",base),operation);
             runOnUiThread(()->{if(api!=original||isDestroyed())return;drafts.put(selectedThreadId,composer==null?"":composer.getText().toString());selectedThreadId=response.optString("id");if(composer!=null)composer.setText("");beginPolling(true);});
@@ -978,102 +1973,184 @@ public final class MainActivity extends Activity {
         LinearLayout labels=vertical();TextView label=text(title,16,foreground);label.setTextIsSelectable(false);labels.addView(label);TextView description=text(subtitle,12,muted);description.setTextIsSelectable(false);description.setPadding(0,0,0,dp(6));labels.addView(description);row.addView(labels,new LinearLayout.LayoutParams(0,-2,1));
         ImageView arrow=new ImageView(this);arrow.setImageDrawable(new UiIcon("next",muted));row.addView(arrow,new LinearLayout.LayoutParams(dp(20),dp(20)));row.setBackground(rounded(surface(31,31,31),14));LinearLayout.LayoutParams spacing=new LinearLayout.LayoutParams(-1,-2);spacing.topMargin=dp(8);parent.addView(row,spacing);row.setOnClickListener(v->action.run());return description;
     }
-    private void settingsPage() {
-        android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"设置");ScrollView settingsScroll=new ScrollView(this);LinearLayout items=vertical();settingsScroll.addView(items);page.addView(settingsScroll,new LinearLayout.LayoutParams(-1,0,1));
-        items.addView(text("连接与设备",13,muted));
-        TextView connectionHint=settingRow(items,"连接方式",networkModeLabel(),()->{});((View)connectionHint.getParent()).setOnClickListener(v->connectionSettingsDialog(v));
-        settingRow(items,"当前电脑",api==null?"尚未配对":api.address,()->new AlertDialog.Builder(this).setTitle("电脑连接").setMessage(api==null?"尚未配对":api.address+"\n\n"+SessionService.message).setPositiveButton("重新同步",(d,w)->beginPolling(true)).setNegativeButton("关闭",null).show());
-        TextView networkHint=settingRow(items,"EasyTier 组网",EasyTierVpnService.state,this::easyTierDialog);
-        settingRow(items,"UI 显示模式",displayModeLabel(),this::displaySettings);
-        settingRow(items,"离线语音模型",VoiceModels.ready(this)?"中文模型已下载 · 约 42 MB":"首次使用时下载 · 中文离线识别",()->openVoiceModels(false));
-        settingRow(items,"通知与后台运行","任务完成、审批提醒与系统权限",this::notificationSettings);
-        settingRow(items,"重新同步","重新连接电脑并刷新聊天状态",()->{beginPolling(true);toast("正在重新同步");});
-        settingRow(items,"查看连接引导","预览扫码与配对页面，保留当前连接",()->{dialog.dismiss();connectionPage();});
-        items.addView(text("关于",13,muted));items.addView(text("Codex LAN · "+appVersion()+"\n非官方远控客户端",14,muted));
-          settingRow(items,"检测更新","主／次版本提醒、GitHub 下载与电脑插件更新",appUpdates::open);
-        settingRow(items,"清除本机配对","删除本机连接信息，重新配对电脑",()->new AlertDialog.Builder(this).setTitle("清除本机配对？").setMessage("手机上的连接信息将删除。电脑端的授权记录仍需在电脑撤销；EasyTier 配置保留。")
-            .setNegativeButton("返回",null).setPositiveButton("清除",(d,w)->{generation++;api.cancel();stopService(new android.content.Intent(this,SessionService.class));SessionService.latest=null;api=null;currentState=null;selectedThreadId="";drafts.clear();storage.clear();dialog.dismiss();connectionPage();}).show());
-        android.os.Handler refresh=new android.os.Handler(getMainLooper());Runnable networkRefresh=new Runnable(){public void run(){networkHint.setText(EasyTierVpnService.state);if(dialog.isShowing())refresh.postDelayed(this,1000);}};dialog.setOnDismissListener(d->refresh.removeCallbacks(networkRefresh));
-        dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(-1,-1);refresh.post(networkRefresh);
+    private boolean deviceActionsBlocked(){
+        if(!isSending()&&commandChannels.isEmpty()&&!creatingChat&&!PairingCoordinator.busy()&&!switchingComputer)return false;
+        toast("请等待当前操作完成");
+        return true;
     }
-    private String appVersion(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){return "Preview";}}
-    private android.content.SharedPreferences displayPreferences(){return getSharedPreferences("display",MODE_PRIVATE);}
-    private String displayModeLabel(){android.content.SharedPreferences p=displayPreferences();return p.getBoolean("solar",false)?"日出日落自动切换 · "+p.getString("city","所选位置"):"light".equals(p.getString("mode","dark"))?"明亮模式":"黑色模式";}
-    private void displaySettings(){
-        android.content.SharedPreferences p=displayPreferences();android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"UI 显示模式");
-        page.addView(text("选择适合当前光线的外观",14,muted));RadioGroup modes=new RadioGroup(this);
-        RadioButton dark=new RadioButton(this),light=new RadioButton(this);dark.setId(View.generateViewId());light.setId(View.generateViewId());dark.setText("黑色模式");light.setText("明亮模式");
-        for(RadioButton item:new RadioButton[]{dark,light}){item.setTextColor(foreground);item.setPadding(dp(12),dp(12),dp(12),dp(12));modes.addView(item);}
-        modes.check("light".equals(p.getString("mode","dark"))?light.getId():dark.getId());page.addView(modes);
-        android.widget.Switch automatic=new android.widget.Switch(this);automatic.setText("自动随日出日落改变");automatic.setTextColor(foreground);automatic.setPadding(dp(12),dp(20),dp(12),dp(20));automatic.setChecked(p.getBoolean("solar",false));page.addView(automatic);
-        page.addView(text("日出后使用明亮模式，日落后使用黑色模式。按所选城市在本机计算，无需后台定位或联网。关闭自动切换后，恢复上面选择的外观。",13,muted));
-        settingRow(page,"日出日落所在城市",p.getString("city","尚未选择"),()->chooseThemeCity(()->{dialog.dismiss();recreate();}));
-        modes.setOnCheckedChangeListener((group,id)->{p.edit().putString("mode",id==light.getId()?"light":"dark").putBoolean("solar",false).apply();dialog.dismiss();recreate();});
-        final boolean[] updating={false};automatic.setOnCheckedChangeListener((control,checked)->{
-            if(updating[0])return;
-            if(checked&&!p.contains("latitude")){updating[0]=true;automatic.setChecked(false);updating[0]=false;chooseThemeCity(()->{p.edit().putBoolean("solar",true).apply();dialog.dismiss();recreate();});return;}
-            p.edit().putBoolean("solar",checked).apply();dialog.dismiss();recreate();
+    private void addComputer(boolean scan){
+        if(deviceActionsBlocked())return;
+        closeSettings();
+        connectionPage();
+        if(scan)scanForComputer();
+    }
+    private void computersDialog() {
+        if(deviceActionsBlocked())return;
+        try {
+            JSONArray computers=storage.list();
+            AppSheet list=new AppSheet(this,"我的电脑","desktop");
+            for(int i=0;i<computers.length();i++){
+                JSONObject item=computers.getJSONObject(i);
+                String id=item.getString("fingerprint"),name=item.getString("name");
+                boolean active=id.equals(currentKey());
+                String route="easytier".equals(item.optString("networkMode"))?"EasyTier":"局域网";
+                LinearLayout card=new LinearLayout(this);
+                card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                card.setPadding(dp(14),dp(8),dp(4),dp(8));
+                card.setBackground(rounded(active?(palette.dark?0xff273447:0xffe8efff):surface(50,50,50),16));
+                LinearLayout info=vertical();
+                TextView title=text(name,16,active?accent:foreground);
+                title.setTypeface(TranscriptFont.body(),Typeface.BOLD);
+                title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                title.setPadding(0,dp(4),0,0);
+                title.setTextIsSelectable(false);
+                info.addView(title);
+                TextView detail=text((active?"当前电脑 · ":"")+route,13,muted);
+                detail.setTextIsSelectable(false);
+                detail.setPadding(0,dp(3),0,dp(4));
+                info.addView(detail);
+                card.addView(info,new LinearLayout.LayoutParams(0,-2,1));
+                card.setContentDescription((active?"当前电脑，":"切换到，")+name+"，"+route);
+                card.setOnClickListener(v->{
+                    if(active){manageComputer(list,id,name,true);return;}
+                    if(deviceActionsBlocked())return;
+                    try{
+                        storage.select(id);
+                        list.dismiss();
+                        reopenComputer();
+                    }catch(Exception e){toast(error(e));}
+                });
+                Button manage=icon("more","管理，"+name,false);
+                manage.setOnClickListener(v->manageComputer(list,id,name,active));
+                card.addView(manage,new LinearLayout.LayoutParams(dp(48),dp(48)));
+                list.content(card);
+            }
+            list.message("点选电脑即可切换。每台电脑分别保存局域网地址和 EasyTier 配置。")
+                .primary("添加电脑",()->addComputer(false)).show();
+        }catch(Exception e){toast("无法读取电脑列表，请稍后再试");}
+    }
+    private void manageComputer(AppSheet parent,String id,String name,boolean active){
+        AppSheet actions=new AppSheet(this,name,"desktop");
+        actions.row("edit","重命名",null,()->{
+            EditText value=field("电脑名称");
+            value.setBackground(rounded(surface(52,52,52),14));
+            value.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(60)});
+            value.setText(name);value.selectAll();
+            new AppSheet(this,"重命名电脑","edit").content(value).validate("保存",()->{
+                String label=value.getText().toString().trim();
+                if(label.isEmpty()){value.setError("请输入电脑名称");return false;}
+                if(name.equals(label))return true;
+                try{
+                    storage.rename(id,label);
+                    if(active&&id.equals(currentKey())){
+                        computerName=label;
+                        try{
+                            startService(new android.content.Intent(this,SessionService.class).setAction("rename")
+                                .putExtra("computer",id).putExtra("name",label));
+                        }catch(RuntimeException unavailable){toast("已重命名，通知将在下次同步时更新");}
+                        refreshSettings();
+                        if(currentState!=null)render(currentState);
+                    }
+                    parent.dismiss();computersDialog();
+                    return true;
+                }catch(Exception error){value.setError(error(error));return false;}
+            }).cancel("取消").show();
         });
-        dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(-1,-1);
-    }
-    private void saveThemeCity(String city,double latitude,double longitude,Runnable done){
-        if(!Double.isFinite(latitude)||!Double.isFinite(longitude)||Math.abs(latitude)>90||Math.abs(longitude)>180){toast("纬度范围 -90～90，经度范围 -180～180");return;}
-        displayPreferences().edit().putString("city",city).putLong("latitude",Double.doubleToLongBits(latitude)).putLong("longitude",Double.doubleToLongBits(longitude)).apply();done.run();
-    }
-    private void chooseThemeCity(Runnable done){
-        String[] cities={"北京","上海","广州","深圳","成都","杭州","武汉","西安","乌鲁木齐","自定义经纬度"};
-        double[][] points={{39.90,116.40},{31.23,121.47},{23.13,113.26},{22.54,114.06},{30.57,104.07},{30.27,120.15},{30.59,114.31},{34.34,108.94},{43.83,87.62}};
-        new AlertDialog.Builder(this).setTitle("日出日落所在城市").setItems(cities,(d,index)->{
-            if(index<points.length){saveThemeCity(cities[index],points[index][0],points[index][1],done);return;}
-            LinearLayout form=vertical();form.setPadding(dp(20),dp(4),dp(20),dp(8));EditText name=field("城市名称"),lat=field("纬度，例如 31.23"),lon=field("经度，例如 121.47");
-            int type=android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL|android.text.InputType.TYPE_NUMBER_FLAG_SIGNED;lat.setInputType(type);lon.setInputType(type);form.addView(name);form.addView(lat);form.addView(lon);
-            AlertDialog custom=new AlertDialog.Builder(this).setTitle("自定义位置").setView(form).setNegativeButton("取消",null).setPositiveButton("保存",null).create();custom.setOnShowListener(v->custom.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{try{double latitude=Double.parseDouble(lat.getText().toString()),longitude=Double.parseDouble(lon.getText().toString());if(Math.abs(latitude)>90||Math.abs(longitude)>180)throw new Exception();saveThemeCity(name.getText().toString().trim().isEmpty()?"自定义位置":name.getText().toString().trim(),latitude,longitude,()->{custom.dismiss();done.run();});}catch(Exception error){toast("请输入有效的经纬度");}}));custom.show();
+        if(active){
+            actions.row("wifi","连接方式",networkModeLabel(),()->{parent.dismiss();connectionSettingsDialog(modeForComputer);});
+            actions.row("network","EasyTier 组网",networkStatus(),()->{parent.dismiss();easyTierDialog();});
+        }
+        actions.destructiveRow("trash","移除此电脑",null,()->{
+            if(removalBlockedByEt(id,name))return;
+            new AppSheet(this,"移除「"+name+"」？","trash")
+                .message("将从手机移除这台电脑的配对。其他电脑不受影响，重新配对时可恢复原来的组网设置。")
+                .danger("移除配对",()->{
+                    if(deviceActionsBlocked()||removalBlockedByEt(id,name))return;
+                    try{
+                        storage.remove(id);
+                        parent.dismiss();
+                        if(active){
+                            if(storage.load()==null)stopService(new android.content.Intent(this,SessionService.class));
+                            reopenComputer();
+                        }else computersDialog();
+                    }catch(Exception error){toast(error(error));}
+                }).cancel("取消").show();
         }).show();
     }
-    private void notificationSettings() {
-        new AlertDialog.Builder(this).setTitle("通知与后台同步")
-            .setItems(new String[]{"隐藏后台同步运行提示", "隐藏 EasyTier 运行提示", "任务完成：横幅/锁屏提醒", "需要审批：横幅/锁屏提醒", "全部通知类别与权限", "HyperOS 后台/省电设置"}, (dialog, which) -> {
-                if (which < 2) {
-                    String channel = which == 0 ? "chat_connection" : "easytier";
-                    new AlertDialog.Builder(this).setTitle("隐藏运行提示")
-                        .setMessage("在下一页关闭此通知类别即可隐藏常驻提示。请保留应用总通知权限，以及“连接成功”“需要审批”“任务完成或失败”类别。Android 系统自己的 VPN/活动应用标识仍由系统管理。")
-                        .setPositiveButton("打开此类别", (details, button) -> openNotificationChannel(channel))
-                        .setNegativeButton("返回", null).show();
-                } else if (which == 2 || which == 3) {
-                    String channel = which == 2 ? ChatNotifications.resultChannel(this) : "chat_approval";
-                    new AlertDialog.Builder(this).setTitle("开启横幅与锁屏提醒")
-                        .setMessage("请在下一页启用通知、悬浮通知/横幅、锁屏通知，并选择提醒而非静默。若类别页面没有这些选项，请到应用通知设置开启“Codex LAN”的悬浮通知和锁屏通知；勿扰模式也可能抑制提示。锁屏息屏时不会显示亮屏顶部横幅，是否亮屏由系统通知设置决定。")
-                        .setPositiveButton("打开此类别", (details, button) -> openNotificationChannel(channel))
-                        .setNeutralButton("应用通知设置", (details, button) -> startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())))
-                        .setNegativeButton("返回", null).show();
-                } else if (which == 4) {
-                    startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
-                } else startActivity(new android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-            })
-            .setNegativeButton("返回", null).show();
+    private boolean removalBlockedByEt(String id,String name){
+        if(!EasyTierVpnService.belongsTo(id))return false;
+        AppSheet notice=new AppSheet(this,"请先断开 EasyTier","network");
+        if(id.equals(currentKey())){
+            notice.message("手机正在使用「"+name+"」的组网配置。请手动断开 EasyTier 后再移除配对。")
+                .primary("前往组网设置",this::easyTierDialog).cancel("取消");
+        }else{
+            notice.message("手机正在使用「"+name+"」的组网配置。请先切换到这台电脑，在「EasyTier 组网」中断开后再移除配对。")
+                .primary("知道了",null);
+        }
+        notice.show();
+        return true;
     }
-    private void openNotificationChannel(String channel) {
-        try {
-            startActivity(new android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())
-                .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel));
-        } catch (android.content.ActivityNotFoundException unavailable) {
-            startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
+
+    private void closeSettings(){
+        if(settingsDialog!=null)settingsDialog.dismiss();
+    }
+    private String networkStatus(){
+        return ConnectionDraft.networkStatus(EasyTierVpnService.running,EasyTierVpnService.belongsTo(currentKey()),EasyTierVpnService.state);
+    }
+    private void refreshSettings(){
+        if(settingsHome==null)return;
+        settingsHome.update(computerLabel(),currentState==null,currentState!=null&&currentState.optBoolean("online"),
+                networkModeLabel(),networkStatus());
+    }
+    private void settingsPage(){
+        if(isFinishing()||isDestroyed()||settingsDialog!=null&&settingsDialog.isShowing())return;
+        Dialog dialog=new Dialog(this);
+        settingsDialog=dialog;
+        LinearLayout page=panel(dialog,"设置");
+        ScrollView scroll=new ScrollView(this);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        settingsHome=new SettingsHome(this,appVersion(),this::openSetting,this::refreshSettings);
+        scroll.addView(settingsHome,new ScrollView.LayoutParams(-1,-2));
+        page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        refreshSettings();
+        dialog.setOnDismissListener(d->{if(settingsDialog==dialog){settingsHome=null;settingsDialog=null;}});
+        fullWindow(dialog.getWindow());
+        dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dialog.show();
+        dialog.getWindow().setLayout(-1,-1);
+    }
+    private void openSetting(SettingsHome.Action action){
+        switch(action){
+            case COMPUTERS:computersDialog();break;
+            case SCAN:addComputer(true);break;
+            case SYNC:beginPolling(true);toast("正在重新同步");break;
+            case ADDRESS:connectionSettingsDialog(modeForComputer);break;
+            case NETWORK:easyTierDialog();break;
+            case APPEARANCE:AppPreferences.appearance(this,this::recreate);break;
+            case NOTIFICATIONS:AppPreferences.notifications(this);break;
+            case VOICE:openVoiceModels(false);break;
+            case UPDATES:appUpdates.open();break;
         }
     }
+    private String appVersion(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){return "Preview";}}
+
     @Override protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent); setIntent(intent);
         if(android.content.Intent.ACTION_MAIN.equals(intent.getAction())&&intent.hasCategory(android.content.Intent.CATEGORY_LAUNCHER)){showLaunchAnimation();appUpdates.launch();}
         refreshPairingUi();
-        String id = intent.getStringExtra("threadId"); if (id != null && !id.isEmpty() && !id.equals(selectedThreadId)) {
+        String id = notificationThread(intent);
+        if(id!=null&&!id.isEmpty())closeSettings();
+        if (id != null && !id.isEmpty() && !id.equals(selectedThreadId)) {
             if(composer != null)drafts.put(selectedThreadId,composer.getText().toString()); selectedThreadId = id;
             if(composer != null)composer.setText(drafts.containsKey(id)?drafts.get(id):"");
         }
         if (api != null) beginPolling();
     }
     @Override protected void onSaveInstanceState(Bundle out) {
-        out.putBoolean("connectionGuideVisible",connectionGuideVisible);out.putBoolean("pairingInProgress",PairingCoordinator.busy()||pairingProgressCard!=null&&pairingProgressCard.getVisibility()==View.VISIBLE);
+        tools.save(out);
+        out.putBoolean("settingsVisible",settingsDialog!=null&&settingsDialog.isShowing());
+        if(scanningForEt!=null)out.putString("scanningForEt",scanningForEt);
+        out.putBoolean("switchingComputer",switchingComputer);out.putString("computer",currentKey());out.putBoolean("connectionGuideVisible",connectionGuideVisible);out.putBoolean("pairingInProgress",PairingCoordinator.busy()||pairingProgressCard!=null&&pairingProgressCard.getVisibility()==View.VISIBLE);
         if(api != null && composer != null)drafts.put(selectedThreadId,composer.getText().toString());
         out.putString("selectedChat",selectedThreadId);out.putStringArrayList("draftIds",new java.util.ArrayList<>(drafts.keySet()));out.putStringArrayList("draftValues",new java.util.ArrayList<>(drafts.values()));super.onSaveInstanceState(out);
     }
@@ -1085,8 +2162,8 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter filter = new android.content.IntentFilter(SessionService.UPDATE);filter.addAction(PairingCoordinator.UPDATE);filter.addAction(SessionService.USAGE_UPDATE);
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(updates, filter, RECEIVER_NOT_EXPORTED); else registerReceiver(updates, filter);
         refreshPairingUi();
-        if(api==null&&connectionGuideVisible&&!PairingCoordinator.busy()&&!PairingCoordinator.failed())try{JSONObject pending=PairingCoordinator.pending(this);if(pending!=null&&"waiting".equals(pending.optString("phase"))&&android.net.VpnService.prepare(this)==null)PairingCoordinator.start(this);}catch(Exception ignored){}
-        if (api != null) {restoreSavedNetwork();beginPolling();}
+        if(connectionGuideVisible&&!PairingCoordinator.busy()&&!PairingCoordinator.failed())try{JSONObject pending=PairingCoordinator.pending(this);if(pending!=null&&"waiting".equals(pending.optString("phase"))&&android.net.VpnService.prepare(this)==null)PairingCoordinator.start(this);}catch(Exception ignored){}
+        if (api != null && !connectionGuideVisible && !switchingComputer) {if(scanningForEt==null&&etImportInput==null)restoreSavedNetwork();beginPolling();}
         renderHandler.post(themeClock);
     }
     @Override protected void onPause(){
@@ -1095,8 +2172,12 @@ public final class MainActivity extends Activity {
         if(root!=null)root.requestFocus();super.onPause();
     }
     @Override protected void onPostResume(){super.onPostResume();getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);if(root!=null)root.requestFocus();}
-    @Override protected void onStop() { cancelVoice();renderHandler.removeCallbacks(themeClock);if(!restoreVpnPermission)networkRestoreAttempted=false;visible = false; generation++;modelOpenWanted="";modelLoading.clear(); unregisterReceiver(updates); if (api != null) { getPreferences(MODE_PRIVATE).edit().putString("selected:" + api.fingerprint,selectedThreadId).apply(); api.cancel(); } commands.clear();for(RemoteApi channel:commandChannels.values())channel.cancel();commandChannels.clear(); dismissRailPreview();dismissModelPopup();if(usagePopup!=null)usagePopup.dismiss();if(jumpRail!=null)jumpRail.cancel();super.onStop(); }
+    @Override protected void onStop() {
+        for(QuestionAnswers answers:questionDrafts.values())answers.clearSecrets();
+        questionSignature="";
+        if(questionContent!=null)questionContent.removeAllViews();
+        if(tools!=null)tools.clearProgress();cancelVoice();renderHandler.removeCallbacks(themeClock);if(!restoreVpnPermission)networkRestoreAttempted=false;visible = false; generation++;modelOpenWanted="";modelLoading.clear(); unregisterReceiver(updates); if (api != null) { getPreferences(MODE_PRIVATE).edit().putString("selected:" + api.fingerprint,selectedThreadId).apply(); api.cancel(); } commands.clear();for(RemoteApi channel:commandChannels.values())channel.cancel();commandChannels.clear(); dismissRailPreview();dismissModelPopup();if(usagePopup!=null)usagePopup.dismiss();if(jumpRail!=null)jumpRail.cancel();super.onStop(); }
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused&&appUpdates!=null)appUpdates.focus();}
     @Override public void startActivityForResult(android.content.Intent intent,int request,Bundle options){if(appUpdates!=null)appUpdates.external();try{super.startActivityForResult(intent,request,options);}catch(RuntimeException e){if(appUpdates!=null)appUpdates.navigationFailed();throw e;}}
-    @Override protected void onDestroy() { cancelVoice();if(speechInput!=null)speechInput.destroy();if(voiceModels!=null)voiceModels.close();generation++;renderRevision++;renderHandler.removeCallbacks(prepareRows);renderHandler.removeCallbacks(flushRows);renderWorker.shutdownNow();chatFiles.close();if(appUpdates!=null)appUpdates.close(); if (api != null) api.cancel(); worker.shutdownNow(); super.onDestroy(); }
+    @Override protected void onDestroy() { closeSettings();if(tools!=null)tools.resetSkills();cancelVoice();if(speechInput!=null)speechInput.destroy();if(voiceModels!=null)voiceModels.close();generation++;renderRevision++;renderHandler.removeCallbacks(prepareRows);renderHandler.removeCallbacks(flushRows);renderWorker.shutdownNow();chatFiles.close();if(appUpdates!=null)appUpdates.close(); if (api != null) api.cancel(); worker.shutdownNow(); super.onDestroy(); }
 }

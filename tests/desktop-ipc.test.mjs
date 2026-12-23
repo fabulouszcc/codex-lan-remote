@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { mkdtemp, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DesktopIpcClient, FrameDecoder, encodeFrame } from '../server/desktop-ipc.mjs';
 
@@ -35,9 +36,11 @@ test('desktop subscriptions accept large valid chat frames while retaining a har
 });
 
 async function fixture(t, onRequest, options = {}) {
+  // The default macOS TMPDIR plus a UUID can exceed Darwin's 104-byte sun_path.
+  const root = process.platform === 'darwin' ? await mkdtemp('/tmp/lan-ipc-') : null;
   const pipePath = process.platform === 'win32'
     ? `\\\\.\\pipe\\codex-lan-test-${randomUUID()}`
-    : join(tmpdir(), `codex-lan-test-${randomUUID()}.sock`);
+    : join(root || tmpdir(), `codex-lan-test-${randomUUID()}.sock`);
   const sockets = new Set();
   const messages = [];
   const server = net.createServer(socket => {
@@ -61,6 +64,7 @@ async function fixture(t, onRequest, options = {}) {
     client.close();
     for (const socket of sockets) socket.destroy();
     await new Promise(resolveClose => server.close(resolveClose));
+    if (root) await rmdir(root);
   });
   await client.connect();
   return { client, messages };
@@ -71,13 +75,13 @@ function respond(request, send, result, owner = 'desktop-owner') {
     resultType: 'success', handledByClientId: owner, result });
 }
 
-test('discovers actual owner, reads settings, and accepts only matching owner/target/version state', async t => {
+for (const version of [11, 13]) test(`discovers actual owner and accepts only matching owner/target state v${version}`, async t => {
   const { client, messages } = await fixture(t, (request, send) => {
     if (request.method === 'thread-owner-discovery') respond(request, send, { supportsUntrustedAppInput: true });
     if (request.method === 'thread-follower-read-model-settings') respond(request, send, { settings: { model: 'test-model' } });
     if (request.method === 'thread-stream-following-changed' && request.params.following) {
       const message = { type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'desktop-owner',
-        targetClientIds: ['probe-client'], version: 11,
+        targetClientIds: ['probe-client'], version,
         params: { hostId: 'local', conversationId: 'test-thread', change: { type: 'snapshot', revision: 1, conversationState: { id: 'test-thread' } } } };
       send({ ...message, sourceClientId: 'wrong-owner' });
       send({ ...message, targetClientIds: ['wrong-client'] });
@@ -171,4 +175,25 @@ test('user input uses the installed v1 response envelope and an explicitly autho
   assert.equal(sent.version,1);assert.equal(sent.targetClientId,'desktop-owner');
   assert.deepEqual(sent.params,{conversationId:'allowed-thread',requestId:7,response:{answers}});
   await assert.rejects(client.replyUserInput('other-thread',7,answers,'desktop-owner'),/not enabled/);
+});
+
+test('legacy start and steer carry typed images and skills plus desktop attachment metadata',async t=>{
+  const {client,messages}=await fixture(t,(request,send)=>{
+    if(request.method.startsWith('thread-follower-')) respond(request,send,{ok:true});
+  },{controlThreadIds:['allowed-thread']});
+  const skill={name:'demo',path:'/x/demo/SKILL.md'};
+  const image={id:'image',name:'image.png',path:'/x/image.png',kind:'image'};
+  const file={id:'file',name:'a.txt',path:'/x/a.txt',kind:'file'};
+  const options={ownerId:'desktop-owner',cwd:'/x',attachments:[image,file],skill};
+  await client.startTurn('allowed-thread','/demo read',options);
+  await client.steerTurn('allowed-thread','/demo read',options);
+  await client.compactThread('allowed-thread','desktop-owner');
+  const start=messages.find(m=>m.method==='thread-follower-start-turn').params.turnStart;
+  const steer=messages.find(m=>m.method==='thread-follower-steer-turn').params;
+  assert.deepEqual(steer.input,start.request.input);
+  assert.deepEqual(steer.input.slice(1),[{type:'localImage',path:image.path},{type:'skill',...skill}]);
+  assert.ok(steer.input[0].text.includes('## a.txt: /x/a.txt'));
+  assert.equal(start.context.restoreMessage.context.imageAttachments[0].localPath,image.path);
+  assert.equal(steer.restoreMessage.context.fileAttachments[0].path,file.path);
+  assert.equal(messages.find(m=>m.method==='thread-follower-compact-thread').params.conversationId,'allowed-thread');
 });

@@ -41,13 +41,66 @@ public class MobileStateTest {
     @Test public void canonicalArrivingBeforeAckDoesNotShowADuplicateAndQueuesAreMarkedPending()throws Exception{
         SentMessages sent=new SentMessages();sent.accepted("chat","one","same",SentMessages.users(echoThread("old")).keySet());assertEquals(0,sent.project(echoThread("old","new")).getJSONArray("confirmedMessages").length());
         JSONObject thread=new JSONObject().put("id","queued-chat").put("queuedMessages",new JSONArray().put(new JSONObject().put("id","q").put("text","next").put("status","queued")));
-        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertEquals(1,rows.size());assertEquals("user",rows.get(0).type);assertTrue(rows.get(0).data.getString("delivery").contains("已排队"));
+        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertEquals(1,rows.size());assertEquals("welcome",rows.get(0).type);assertEquals(1,thread.getJSONArray("queuedMessages").length());
     }
     @Test public void visibleSendModeControlsQueueOrSteerWithoutChangingIdleAndStop()throws Exception{
         JSONObject current=state("inProgress","",true).put("online",true),thread=current.getJSONArray("threads").getJSONObject(0);thread.put("queueSupported",true);
         assertEquals("queue",MobileState.composerAction(current,thread,false,"next","queue"));assertEquals("steer",MobileState.composerAction(current,thread,false,"next","steer"));assertEquals("interrupt",MobileState.composerAction(current,thread,false,"","steer"));
         thread.put("queueSupported",false);assertEquals("none",MobileState.composerAction(current,thread,false,"next","queue"));
         thread.getJSONArray("turns").getJSONObject(0).put("status","completed");assertEquals("start",MobileState.composerAction(current,thread,false,"first","steer"));
+    }
+    @Test public void nativeBridgeRequiresExplicitSteerAndNeverOffersUnsupportedStop()throws Exception{
+        JSONObject current=state("inProgress","",true).put("online",true);
+        JSONObject thread=current.getJSONArray("threads").getJSONObject(0);
+        JSONObject caps=new JSONObject().put("start",true).put("steer",true).put("interrupt",false)
+            .put("queue",false).put("model",false).put("approvals",false).put("answer",false);
+        thread.put("connectionMode","native").put("connectionNotice","请在电脑处理审批")
+            .put("capabilities",caps).put("queueSupported",true).put("activeTurnId","run");
+        assertEquals("none",MobileState.composerAction(current,thread,false,"next","queue"));
+        assertEquals("none",MobileState.composerAction(current,thread,false,"next"));
+        assertTrue(MobileState.composerHint(thread,"none","queue",false).contains("切换为插话"));
+        assertEquals("steer",MobileState.composerAction(current,thread,false,"next","steer"));
+        assertEquals("none",MobileState.composerAction(current,thread,false,"","steer"));
+        assertTrue(MobileState.composerHint(thread,"none","steer",true).contains("电脑"));
+        for(String op:new String[]{"queue","queue-remove","model","approve","answer","interrupt"})assertFalse(MobileState.supports(thread,op));
+        thread.getJSONArray("approvals").put(new JSONObject().put("id","a"));
+        assertEquals(0,MobileState.alerts(null,current).length());
+        thread.put("activeTurnId","");
+        assertEquals("start",MobileState.composerAction(current,thread,false,"next","queue"));
+        assertEquals("请在电脑处理审批",MobileState.composerHint(thread,"start","queue",false));
+        caps.put("start",false);
+        assertEquals("none",MobileState.composerAction(current,thread,false,"next","steer"));
+    }
+    @Test public void backgroundHistoryKeepsLiveCapabilitiesAndLegacySupport()throws Exception{
+        JSONObject current=state("inProgress","",true).put("online",true);
+        JSONObject thread=current.getJSONArray("threads").getJSONObject(0);
+        thread.put("metadataOnly",true).put("connectionMode","native").put("connectionNotice","电脑处理")
+            .put("capabilities",new JSONObject().put("steer",true).put("queue",false));
+        JSONObject history=state("completed","old",false).getJSONArray("threads").getJSONObject(0);
+        JSONObject merged=MobileState.mergeHistory(current,history).getJSONArray("threads").getJSONObject(0);
+        assertEquals("native",merged.getString("connectionMode"));assertEquals("电脑处理",merged.getString("connectionNotice"));
+        assertTrue(MobileState.supports(merged,"steer"));assertFalse(MobileState.supports(merged,"approve"));
+        merged.put("connectionMode","offline");
+        assertFalse(MobileState.supports(merged,"steer"));assertEquals("",MobileState.activeTurnId(merged));
+        assertEquals("电脑处理",MobileState.unavailableReason(current,merged,false));
+        merged.remove("capabilities");merged.remove("connectionMode");merged.put("queueSupported",true);
+        for(String op:new String[]{"queue","queue-remove","model","approve","answer","interrupt","start","steer"})assertTrue(MobileState.supports(merged,op));
+        merged.put("writable",false);assertFalse(MobileState.supports(merged,"approve"));
+    }
+    @Test public void createThreadCapabilityFollowsCatalogThroughStateUpdates()throws Exception{
+        JSONObject project=new JSONObject().put("id","p").put("groupId","project:a").put("groupOrder",0);
+        JSONObject loose=new JSONObject().put("id","b").put("groupId","chats").put("groupOrder",1);
+        JSONObject response=new JSONObject().put("threads",new JSONArray().put(project).put(loose));
+        JSONObject live=new JSONObject().put("online",true);
+        assertFalse(MobileState.canCreateThreads(live));
+        JSONObject legacy=MobileState.withCatalog(live,response);
+        assertEquals("p",ChatCatalog.rows(legacy).get(0).getString("baseThreadId"));
+        assertEquals("",ChatCatalog.rows(legacy).get(1).getString("baseThreadId"));
+        JSONObject blocked=MobileState.withCatalog(legacy,response.put("canCreateThreads",false));
+        assertEquals("",ChatCatalog.rows(blocked).get(0).getString("baseThreadId"));
+        JSONObject enabled=MobileState.withCatalog(blocked,response.put("canCreateThreads",true));
+        assertTrue(MobileState.canCreateThreads(MobileState.merge(enabled,new JSONObject()).put("online",true)));
+        assertFalse(MobileState.canCreateThreads(MobileState.offline(enabled)));
     }
     @Test public void markdownTablesAreStructuredAndRespectCodeAndEscapedPipes(){
         String text="说明\n\n| 项目 | 状态 |\n| :--- | ---: |\n| **同步** | `a|b` |\n| 文件 \\| 图片 | 完成 |\n\n```md\n| raw | pipes |\n| --- | --- |\n```";
@@ -65,9 +118,70 @@ public class MobileStateTest {
         java.io.File file=officeFixture("docx","word/document.xml","<w:document xmlns:w='"+w+"' xmlns:m='"+m+"'><w:body><w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr><w:r><w:t>标题</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val='2'/><w:vMerge w:val='restart'/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>&lt;内容&gt;</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val='2'/><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p><m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath></w:p></w:body></w:document>");
         try{String html=WordContent.preview(file);assertTrue(html.contains("<h1"));assertTrue(html.contains("colspan='2' rowspan='2'"));assertTrue(html.contains("<strong>&lt;内容&gt;</strong>"));assertTrue(html.contains("class='fraction'"));assertTrue(html.contains("<span>a</span><span>b</span>"));assertFalse(html.contains("<内容>"));}finally{file.delete();}
     }
-    @Test public void missingSelectionRecoversOnlyToAnExistingCatalogChat()throws Exception{
-        JSONArray catalog=new JSONArray().put(new JSONObject().put("id","gone")).put(new JSONObject()).put(new JSONObject().put("id","valid"));
-        assertEquals("valid",MobileState.replacementSelection(catalog,"gone"));assertEquals("",MobileState.replacementSelection(new JSONArray(),"gone"));assertEquals("",MobileState.replacementSelection(new JSONArray().put(new JSONObject().put("id","gone")),"gone"));
+    @Test public void missingSelectionNeverRedirectsToAnotherChat()throws Exception{
+        JSONArray catalog=new JSONArray().put(new JSONObject().put("id","unrelated"));
+        JSONObject cached=new JSONObject().put("online",true).put("threads",new JSONArray().put(new JSONObject().put("id","gone")))
+            .put("catalog",catalog).put("selectedThreadId","unrelated");
+        JSONObject missing=MobileState.missingSelection(cached,"gone");
+        assertEquals("unrelated",cached.getString("selectedThreadId"));
+        assertEquals("gone",missing.getString("selectedThreadId"));
+        assertEquals("gone",MobileState.initialSelection(missing.getString("selectedThreadId"),catalog));
+        assertTrue(MobileState.isMissing(missing,"gone"));
+        assertFalse(MobileState.isMissing(missing,"unrelated"));
+        assertFalse(ChatCatalog.canOpen(missing,"gone"));
+        assertTrue(ChatCatalog.canOpen(missing,"unrelated"));
+        JSONObject updated=MobileState.merge(missing,new JSONObject().put("threads",catalog));
+        assertTrue(MobileState.isMissing(MobileState.offline(updated),"gone"));
+        assertEquals("gone",updated.getString("selectedThreadId"));
+        assertEquals("unrelated",MobileState.initialSelection("",catalog));
+        assertEquals("",MobileState.initialSelection("",new JSONArray()));
+    }
+    @Test public void successfulDirectoryControlsSidebarAndSearchEvenAfterDeltaOrRestart()throws Exception{
+        JSONObject old=new JSONObject().put("id","old").put("name","Removed").put("historyReady",true);
+        JSONObject live=new JSONObject().put("id","keep").put("name","Cached name").put("ready",true);
+        JSONObject fresh=new JSONObject().put("id","keep").put("name","Renamed").put("groupId","project:p");
+        JSONObject state=new JSONObject().put("online",true).put("threads",new JSONArray().put(old).put(live));
+        assertEquals(2,ChatCatalog.rows(state).size());
+        JSONObject listed=MobileState.withCatalog(state,new JSONObject().put("threads",new JSONArray().put(fresh)));
+        assertTrue(ChatCatalog.canOpen(state,"old"));
+        assertFalse(ChatCatalog.canOpen(listed,"old"));
+        assertEquals(1,ChatCatalog.rows(listed).size());
+        JSONObject row=ChatCatalog.rows(listed).get(0);
+        assertEquals("Renamed",row.getString("name"));
+        assertTrue(row.getBoolean("ready"));
+        assertEquals("project:p",row.getString("groupId"));
+        JSONObject merged=MobileState.merge(listed,new JSONObject().put("threads",new JSONArray().put(old)));
+        JSONObject offline=MobileState.offline(MobileState.mergeHistory(merged,old));
+        assertEquals(1,ChatCatalog.rows(offline).size());
+        assertTrue(ChatCatalog.canOpen(offline,"keep"));
+        assertFalse(ChatCatalog.canOpen(offline,"old"));
+        assertEquals(2,offline.getJSONArray("threads").length());
+    }
+    @Test public void successfulEmptyCatalogDiffersFromNoResponse()throws Exception{
+        JSONObject row=new JSONObject().put("id","old").put("name","Stale");
+        JSONObject state=new JSONObject().put("threads",new JSONArray().put(row));
+        JSONObject start=MobileState.merge(null,state);
+        assertFalse(start.has("catalog"));
+        assertTrue(ChatCatalog.canOpen(start,"old"));
+        JSONObject empty=MobileState.withCatalog(start,new JSONObject().put("threads",new JSONArray()));
+        assertTrue(ChatCatalog.rows(empty).isEmpty());
+        assertTrue(ChatCatalog.rows(MobileState.offline(empty)).isEmpty());
+        assertFalse(ChatCatalog.canOpen(empty,"old"));
+        JSONObject restored=MobileState.withCatalog(empty,state);
+        assertTrue(ChatCatalog.canOpen(restored,"old"));
+    }
+    @Test public void staleNotificationAndDelayedDirectoryCannotReopenMissingId()throws Exception{
+        JSONObject stale=new JSONObject().put("id","old").put("name","Same");
+        JSONObject valid=new JSONObject().put("id","valid").put("name","Same");
+        JSONObject state=new JSONObject().put("threads",new JSONArray().put(stale).put(valid));
+        JSONObject missing=MobileState.missingSelection(state,"old");
+        assertFalse(ChatCatalog.canOpen(missing,"old"));
+        JSONObject delayed=MobileState.withCatalog(missing,state);
+        assertEquals(1,ChatCatalog.rows(delayed).size());
+        assertEquals("valid",ChatCatalog.rows(delayed).get(0).getString("id"));
+        assertFalse(ChatCatalog.canOpen(delayed,"old"));
+        assertTrue(ChatCatalog.canOpen(delayed,"valid"));
+        assertTrue(MobileState.pollObsolete(12,13,"old","valid",true));
     }
     @Test public void lanHistoryIsBoundedDeduplicatedAndRejectsUnsafeAddresses()throws Exception{
         JSONObject saved=new JSONObject().put("lanHistory",new JSONArray().put("http://192.168.1.2").put("https://user@192.168.1.2").put("https://127.0.0.1").put("https://999.1.1.1").put("https://192.168.1.2/path"));
@@ -86,6 +200,57 @@ public class MobileStateTest {
         JSONObject before=state("inProgress","",true),after=state("interrupted","",true);assertEquals(0,MobileState.alerts(before,after).length());
         after.getJSONArray("threads").getJSONObject(0).getJSONArray("turns").getJSONObject(0).put("failureReason","quota");
         assertEquals("quota",MobileState.alerts(before,after).getJSONObject(0).getString("failureReason"));assertEquals(0,MobileState.alerts(after,after).length());
+    }
+    @Test public void metadataOnlyUpdatesDoNotDropReplyTimesAndToolDetails() throws Exception {
+        JSONObject before=state("inProgress","reply",true);
+        JSONObject original=before.getJSONArray("threads").getJSONObject(0).getJSONArray("turns").getJSONObject(0);
+        original.put("completedAtMs",5400).put("durationMs",3400)
+                .put("toolResults",new JSONArray().put(new JSONObject().put("id","tool")))
+                .put("timeline",new JSONArray().put(new JSONObject().put("type","message").put("text","reply")));
+        JSONObject thin=new JSONObject().put("id","turn-1").put("status","completed").put("startedAtMs",2000);
+        JSONObject thread=new JSONObject().put("id","chat-a").put("ready",true).put("metadataOnly",true)
+                .put("turns",new JSONArray().put(thin));
+        JSONObject incoming=new JSONObject().put("threads",new JSONArray().put(thread));
+        JSONObject turn=MobileState.merge(before,incoming).getJSONArray("threads").getJSONObject(0)
+                .getJSONArray("turns").getJSONObject(0);
+        assertEquals("completed",turn.getString("status"));
+        assertEquals(5400,turn.getLong("completedAtMs"));
+        assertEquals(3400,turn.getLong("durationMs"));
+        assertEquals("tool",turn.getJSONArray("toolResults").getJSONObject(0).getString("id"));
+        assertEquals("reply",turn.getJSONArray("timeline").getJSONObject(0).getString("text"));
+        assertEquals("inProgress",original.getString("status"));
+        assertFalse(thin.has("timeline"));
+    }
+    @Test public void delayedHistoryLeavesTheUnpersistedLiveTailAtTheEnd() throws Exception {
+        JSONObject previous=state("completed","old",true);
+        JSONObject thread=previous.getJSONArray("threads").getJSONObject(0);
+        thread.put("metadataOnly",true).put("activeTurnId","live");
+        JSONArray turns=thread.getJSONArray("turns");
+        turns.put(new JSONObject().put("id","middle").put("status","inProgress"));
+        turns.put(new JSONObject().put("id","tail").put("status","completed"));
+        turns.put(new JSONObject().put("id","live").put("status","inProgress"));
+        JSONObject history=new JSONObject().put("id","chat-a").put("turns",new JSONArray()
+            .put(new JSONObject().put("id","extra")).put(new JSONObject().put("id","middle").put("status","completed")));
+        JSONArray merged=MobileState.mergeHistory(previous,history).getJSONArray("threads").getJSONObject(0).getJSONArray("turns");
+        assertEquals(5,merged.length());
+        assertEquals("turn-1",merged.getJSONObject(0).getString("id"));
+        assertEquals("extra",merged.getJSONObject(1).getString("id"));
+        assertEquals("middle",merged.getJSONObject(2).getString("id"));
+        assertEquals("completed",merged.getJSONObject(2).getString("status"));
+        assertEquals("tail",merged.getJSONObject(3).getString("id"));
+        assertEquals("live",merged.getJSONObject(4).getString("id"));
+    }
+    @Test public void disjointHistoryWindowsKeepTheNewestFiftyTurns() throws Exception {
+        JSONObject previous=state("completed","recent",true);
+        JSONObject thread=previous.getJSONArray("threads").getJSONObject(0);
+        thread.put("metadataOnly",true).getJSONArray("turns").getJSONObject(0).put("startedAtMs",60000);
+        JSONArray page=new JSONArray();
+        for(int i=1;i<=50;i++)page.put(new JSONObject().put("id","stored-"+i).put("startedAtMs",i*1000));
+        JSONObject history=new JSONObject().put("id","chat-a").put("turns",page);
+        JSONArray merged=MobileState.mergeHistory(previous,history).getJSONArray("threads").getJSONObject(0).getJSONArray("turns");
+        assertEquals(50,merged.length());
+        assertEquals("stored-2",merged.getJSONObject(0).getString("id"));
+        assertEquals("turn-1",merged.getJSONObject(49).getString("id"));
     }
     @Test public void backgroundHistoryNeverCompletesAnActiveLiveTurn()throws Exception{
         JSONObject current=state("inProgress","",true),thread=current.getJSONArray("threads").getJSONObject(0);thread.put("metadataOnly",true);
@@ -340,6 +505,22 @@ public class MobileStateTest {
         // An old chat/page must never overwrite the newly selected chat.
         assertTrue(gate.begin());assertFalse(gate.complete(201,false));assertTrue(gate.begin());assertTrue(gate.complete(202,true));
     }
+    @Test public void gatewayRestartReselectsMissingChatButKeepsLoadingAndUnchangedRows() throws Exception {
+        JSONArray rows = new JSONArray();
+        JSONObject wire = new JSONObject().put("threads", rows).put("sync", "full");
+        assertFalse(MobileState.selectionMissing(wire, ""));
+        assertTrue(MobileState.selectionMissing(wire, "chosen"));
+        rows.put(new JSONObject().put("id", "another"));
+        assertTrue(MobileState.selectionMissing(wire, "chosen"));
+        JSONObject chosen = new JSONObject().put("id", "chosen").put("metadataOnly", true);
+        rows.put(chosen);
+        assertTrue(MobileState.selectionMissing(wire, "chosen"));
+        chosen.put("metadataOnly", false).put("ready", false);
+        assertFalse(MobileState.selectionMissing(wire, "chosen"));
+        wire.put("sync", "delta");
+        chosen.put("ready", true).put("turns", new JSONArray());
+        assertFalse(MobileState.selectionMissing(wire, "chosen"));
+    }
     @Test public void refreshCancellationDoesNotTurnAnOnlineSessionOfflineOrCommitAnOldChatResponse(){
         assertTrue(MobileState.pollObsolete(4,5,"chat","chat",true));
         assertTrue(MobileState.pollObsolete(4,4,"chat","other",true));
@@ -358,14 +539,17 @@ public class MobileStateTest {
         thread.put("ready",false);for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
         thread.put("ready",true).put("activeTurnId","");for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
     }
-    @Test public void toolsShareOneGroupPerTurnWithoutDroppingRepliesOrFollowups() throws Exception {
+    @Test public void toolsStayOnTheirSideOfAFollowup() throws Exception {
         JSONObject turn=new JSONObject("{\"id\":\"t\",\"timeline\":[{\"id\":\"u\",\"type\":\"user\",\"text\":\"ask\"},{\"id\":\"a\",\"type\":\"message\",\"text\":\"checking\"},{\"id\":\"x\",\"type\":\"tool\",\"output\":\"one\"},{\"id\":\"f\",\"type\":\"user\",\"text\":\"followup\"},{\"id\":\"y\",\"type\":\"tool\",\"output\":\"two\"},{\"id\":\"z\",\"type\":\"message\",\"text\":\"done\"}]}");
         JSONObject thread=new JSONObject().put("id","chat").put("turns",new JSONArray().put(turn));
         java.util.List<ChatRows.Row> rows=ChatRows.build(thread);
-        assertEquals(5,rows.size());assertEquals("tools",rows.get(2).type);assertEquals(2,rows.get(2).data.getJSONArray("items").length());
-        assertEquals("followup",rows.get(3).data.getString("text"));assertEquals("done",rows.get(4).data.getString("text"));
-        String signature=rows.get(2).signature;turn.getJSONArray("timeline").getJSONObject(4).put("output","changed");
-        java.util.List<ChatRows.Row> changed=ChatRows.build(thread);assertEquals(rows.get(2).key,changed.get(2).key);assertNotEquals(signature,changed.get(2).signature);assertEquals(rows.get(0).signature,changed.get(0).signature);
+        assertEquals(6,rows.size());assertEquals("tools",rows.get(2).type);
+        assertEquals(1,rows.get(2).data.getJSONArray("items").length());
+        assertEquals("followup",rows.get(3).data.getString("text"));assertEquals("tools",rows.get(4).type);
+        assertEquals("done",rows.get(5).data.getString("text"));
+        String signature=rows.get(4).signature;turn.getJSONArray("timeline").getJSONObject(4).put("output","changed");
+        java.util.List<ChatRows.Row> changed=ChatRows.build(thread);assertEquals(rows.get(4).key,changed.get(4).key);
+        assertNotEquals(signature,changed.get(4).signature);assertEquals(rows.get(2).signature,changed.get(2).signature);
     }
     @Test public void rowProjectionKeepsOldHistoryAndApprovalWithoutMixingToolGroups() throws Exception {
         JSONArray turns=new JSONArray();for(int i=0;i<120;i++)turns.put(new JSONObject().put("id","t"+i).put("timeline",new JSONArray().put(new JSONObject().put("id","u").put("type","user").put("text","message "+i)).put(new JSONObject().put("id","tool").put("type","tool"))));

@@ -23,7 +23,8 @@ final class UsagePresentation {
         if(state==null)return "connecting";
         if(!state.optBoolean("online"))return message!=null&&(message.contains("中断")||message.contains("失败")||message.contains("无法"))?"error":"offline";
         if(thread==null||!thread.optBoolean("ready"))return "waiting";
-        if((thread.optJSONArray("approvals")!=null&&thread.optJSONArray("approvals").length()>0)||(thread.optJSONArray("questions")!=null&&thread.optJSONArray("questions").length()>0))return "waiting";
+        if((thread.optJSONArray("approvals")!=null&&thread.optJSONArray("approvals").length()>0)||(thread.optJSONArray("questions")!=null&&thread.optJSONArray("questions").length()>0)
+            || (thread.optJSONArray("attentionRequests")!=null && thread.optJSONArray("attentionRequests").length()>0))return "waiting";
         return MobileState.activeTurnId(thread).isEmpty()?"connected":"busy";
     }
 }

@@ -38,3 +38,52 @@ test('reads are bounded, scoped to references, and recheck resolved private path
   try{await symlink(join(root,'secrets'),join(root,'public'),process.platform==='win32'?'junction':'dir');}catch(e){if(['EPERM','EACCES'].includes(e.code))return;throw e;}
   await assert.rejects(readChatFile(fileReference('public/private.txt'),root),{status:403});
 });
+
+test('only structured image events grant image references, isolated by thread, turn and event',()=>{
+  const picture={type:'imageView',id:'v1',path:'/tmp/screen%20capture.png',completedAtMs:100};
+  const [first,second,generated]=turnTimeline([picture,{...picture,id:'v2'},
+    {type:'imageGeneration',id:'g',savedPath:'/tmp/generated.webp',status:'completed',
+      result:'large-base64',output:'private-output',revisedPrompt:'private-prompt'}
+  ],'chat','turn');
+  const file=first.files[0];
+  assert.equal(first.type,'tool');assert.equal(first.toolType,'imageView');
+  assert.equal(file.kind,'image');assert.equal(file.path,picture.path);assert.equal(file.observedAtMs,100);
+  assert.match(file.id,/^[0-9a-f]{64}$/);
+  assert.notEqual(file.id,second.files[0].id);
+  assert.notEqual(file.id,turnTimeline([picture],'chat','other')[0].files[0].id);
+  assert.notEqual(file.id,turnTimeline([picture],'other','turn')[0].files[0].id);
+  assert.equal(generated.files[0].name,'generated.webp');
+  assert.doesNotMatch(JSON.stringify(generated),/large-base64|private/);
+  const denied=turnTimeline([
+    {type:'imageView',path:'https://example.com/target.png'},
+    {type:'imageView',path:'/tmp/secrets/secret.png'},
+    {type:'imageView',path:'/tmp/plain.txt'},
+    {type:'imageGeneration',status:'failed',savedPath:'/tmp/old.png'},
+    {type:'imageGeneration',result:'/tmp/not-a-file.png'},
+    {type:'commandExecution',output:'/tmp/untrusted.png'},
+    {type:'mcpToolCall',path:'/tmp/untrusted.png'},
+  ]);
+  assert.ok(denied.every(row=>!row.files?.length));
+});
+
+test('desktop image events reject overwritten, unsupported, missing and oversized files',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'chat-pics-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const picture=join(root,'shared.png');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
+  const rows=turnTimeline([
+    {type:'imageView',id:'first',path:picture,completedAtMs:1000},
+    {type:'imageView',id:'second',path:picture,completedAtMs:Date.now()+60000},
+  ]);
+  const get=row=>findChatFile({turns:[{timeline:rows}]},row.files[0].id);
+  await assert.rejects(readChatFile(get(rows[0])),{status:404});
+  await writeFile(picture,png);
+  await assert.rejects(readChatFile(get(rows[0])),{status:409});
+  assert.deepEqual(await readChatFile(get(rows[1])),png);
+  await assert.rejects(readChatFile(get(rows[1]),root,{maxBytes:12}),{status:413});
+  await writeFile(picture,'text disguised as an image');
+  await assert.rejects(readChatFile(get(rows[1])),{status:415});
+  const live=turnTimeline([{type:'imageView',id:'live1',path:picture},{type:'imageView',id:'live2',path:picture}]);
+  await assert.rejects(readChatFile(findChatFile({turns:[{timeline:live}]},live[0].files[0].id)),{status:409});
+  assert.equal(findChatFile({turns:[{timeline:live}]},live[1].files[0].id).stale,undefined);
+});

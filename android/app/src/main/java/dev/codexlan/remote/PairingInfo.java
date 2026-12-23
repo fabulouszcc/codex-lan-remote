@@ -10,12 +10,22 @@ final class PairingInfo {
     final long expiresAt;
     private PairingInfo(String address,String fingerprint,String code,String mode,JSONObject easytier,long expiresAt){this.address=address;this.fingerprint=fingerprint;this.code=code;this.networkMode=mode;this.easytier=easytier;this.expiresAt=expiresAt;}
     JSONObject json() throws Exception {JSONObject value=new JSONObject().put("address",address).put("fingerprint",fingerprint).put("code",code).put("networkMode",networkMode);if(easytier!=null)value.put("easytier",new JSONObject(easytier.toString()));if(expiresAt!=Long.MAX_VALUE)value.put("expiresAt",expiresAt);return value;}
+
+    /** The settings page needs actual network parameters, not just a virtual address. */
+    static PairingInfo parseEasyTier(String text,long now) throws Exception {
+        PairingInfo info=parse(text,now);
+        if(info.easytier==null)throw new Exception("这是仅配对码，不含组网配置。请在电脑端选择「已有 EasyTier」→「入网并配对」重新生成。");
+        return info;
+    }
+
     static PairingInfo parse(String text,long now) throws Exception {
         if(text==null||text.length()>16384)throw new Exception("不是有效的电脑配对二维码");
         JSONObject value;
         try{value=new JSONObject(text);}catch(Exception e){throw new Exception("请使用电脑插件生成的配对二维码");}
         if(!(value.opt("address") instanceof String)||!(value.opt("fingerprint") instanceof String)||!(value.opt("code") instanceof String))throw new Exception("配对信息不完整");
-        String address=MobileState.connectionAddress(value.getString("address"));
+        String address;
+        try{address=MobileState.connectionAddress(value.getString("address"));}
+        catch(java.net.URISyntaxException e){throw new Exception("配对码中的电脑地址格式不正确");}
         String fingerprint=value.getString("fingerprint").replace(":","").replaceAll("\\s","").toLowerCase(java.util.Locale.ROOT);
         String code=value.getString("code").trim();
         if(!fingerprint.matches("[a-f0-9]{64}")||!code.matches("[a-zA-Z0-9_-]{1,128}"))throw new Exception("配对信息格式不正确");
@@ -31,7 +41,10 @@ final class PairingInfo {
             if(dhcp&&raw.has("cidr"))throw new Exception("自动分配不能同时指定手机静态地址");
             et=new JSONObject();for(String key:new String[]{"name","secret",dhcp?"networkCidr":"cidr","peers"}){if(!(raw.opt(key) instanceof String))throw new Exception("EasyTier 入网参数不完整");et.put(key,raw.getString(key));}
             if(dhcp)et.put("dhcp",true);
-            EasyTierProfile profile=new EasyTierProfile(et.getString("name"),et.getString("secret"),et.getString(dhcp?"networkCidr":"cidr"),et.getString("peers"),dhcp);
+            EasyTierProfile profile;
+            // A URI exception can include the entire input, including private node data.
+            try{profile=new EasyTierProfile(et.getString("name"),et.getString("secret"),et.getString(dhcp?"networkCidr":"cidr"),et.getString("peers"),dhcp);}
+            catch(java.net.URISyntaxException e){throw new Exception("二维码中的 EasyTier 节点地址格式不正确");}
             String host=new java.net.URI(address).getHost();
             if(!sameSubnet(host,profile.address,profile.prefix)||(!dhcp&&host.equals(profile.address)))throw new Exception("手机与电脑虚拟地址必须在同一子网且不能重复");
         }else if(value.has("easytier"))throw new Exception("连接方式与组网参数不一致");

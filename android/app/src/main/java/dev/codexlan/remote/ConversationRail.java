@@ -51,6 +51,10 @@ final class ConversationRail extends View {
         if(active!=next||readingFocus!=focus){active=next;readingFocus=focus;if(!tracking)configure(false);postInvalidateOnAnimation();}
     }
     private float dp(float value){return value*getResources().getDisplayMetrics().density;}
+    // Grow towards the transcript, away from the Android back gesture.
+    // Only the hit box expands. Keep the original right-aligned 18 dp strip.
+    static final int TOUCH_WIDTH=44;
+    int visualLeft(){return Math.max(0,getWidth()-Math.round(dp(18)));}
     private float spacing(){return dp(12);}
     private float top(){return (getHeight()-Math.max(0,window.capacity-1)*spacing())/2f;}
     private float bottom(){return top()+Math.max(0,window.capacity-1)*spacing();}
@@ -73,15 +77,16 @@ final class ConversationRail extends View {
         if(Math.abs(targetHighlight-highlight)<.01f)highlight=targetHighlight;
         canvas.save();canvas.clipRect(0,top()-dp(6),getWidth(),bottom()+dp(6));paint.setStrokeCap(Paint.Cap.BUTT);
         int first=Math.max(0,(int)Math.floor(drawnStart)-1),last=Math.min(entries.size()-1,(int)Math.ceil(drawnStart)+window.capacity);
+        float visualCenter=(visualLeft()+getWidth())/2f;
         for(int i=first;i<=last;i++){
             float focus=RailWindow.emphasis(i-drawnFocus)*highlight;
-            float half=dp(3.4f+7.6f*focus);int shade=(int)(76+179*focus);
+            float half=dp(1.8f+6f*focus);int shade=(int)(76+179*focus);
             float reading=Math.max(0,1-Math.abs(i-drawnFocus))*(1-highlight);
-            half=Math.max(half,dp(3.4f+5.6f*reading));shade=Math.max(shade,(int)(76+117*reading));
+            half=Math.max(half,dp(1.8f+2.4f*reading));shade=Math.max(shade,(int)(76+117*reading));
             if(tracking&&i==active){half=Math.max(half,dp(5));shade=Math.max(shade,130);}
             if(!UiPalette.of(getContext()).dark)shade=255-shade;
             paint.setColor(Color.rgb(shade,shade,shade));paint.setStrokeWidth(dp(1.2f+.6f*focus));
-            float y=top()+(i-drawnStart)*spacing();canvas.drawLine(getWidth()/2f-half,y,getWidth()/2f+half,y,paint);
+            float y=top()+(i-drawnStart)*spacing();canvas.drawLine(visualCenter-half,y,visualCenter+half,y,paint);
         }
         canvas.restore();
         if(drawnStart!=targetStart||drawnFocus!=targetFocus||highlight!=targetHighlight)postInvalidateOnAnimation();
@@ -102,6 +107,7 @@ final class ConversationRail extends View {
         if(accessibility!=null&&accessibility.isTouchExplorationEnabled())return super.onTouchEvent(event);
         switch(event.getActionMasked()){
             case MotionEvent.ACTION_DOWN:
+                if(event.getY()<top()-dp(20)||event.getY()>bottom()+dp(20))return false;
                 startX=event.getX();tracking=true;drawnFocus=window.at(event.getY(),top(),bottom());getParent().requestDisallowInterceptTouchEvent(true);preview(event.getY());return true;
             case MotionEvent.ACTION_MOVE:
                 if(tracking&&NavigationPosition.cancelLeft(startX,event.getX(),dp(56))){cancel();configure(false);postInvalidateOnAnimation();return true;}

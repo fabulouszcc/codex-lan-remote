@@ -36,8 +36,8 @@ final class UsageRingsView extends View {
         bounds.set(cx-radius,cy-radius,cx+radius,cy+radius);paint.setAlpha(subdued?110:255);
         if(value>0)canvas.drawArc(bounds,-90,Math.min(360,value*3.6f),false,paint);
     }
-    @Override protected void onDraw(Canvas canvas){super.onDraw(canvas);float d=getResources().getDisplayMetrics().density;float radius=Math.min(getWidth(),getHeight())/2f-7*d;
-        ring(canvas,radius,3.5f*d,outer,OUTER);ring(canvas,radius-6*d,3.5f*d,inner,INNER);
+    @Override protected void onDraw(Canvas canvas){super.onDraw(canvas);float d=getResources().getDisplayMetrics().density;float radius=Math.min(getWidth(),getHeight())/2f-10*d;
+        ring(canvas,radius,2.3f*d,outer,OUTER);ring(canvas,radius-4.4f*d,2.3f*d,inner,INNER);
         if(outer<0&&inner<0){paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(1.5f*d);paint.setColor(Color.GRAY);paint.setAlpha(180);canvas.drawLine(getWidth()/2f-2*d,getHeight()/2f,getWidth()/2f+2*d,getHeight()/2f,paint);}
     }
     @Override protected void onDetachedFromWindow(){if(animator!=null)animator.cancel();super.onDetachedFromWindow();}
