@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import { access, mkdir } from 'node:fs/promises';
 import net from 'node:net';
@@ -8,8 +9,9 @@ export async function availablePort(port, host = '127.0.0.1') {
   await new Promise((resolve, reject) => { server.once('error', () => reject(Error(`端口 ${port} 已被占用，请修改端口`))); server.listen(port, host, resolve); });
   await new Promise(resolve => server.close(resolve));
 }
-export class EasyTierManager {
+export class EasyTierManager extends EventEmitter {
   constructor(binDir, { dataDir = binDir, spawnChild = spawn, runCommand = run, checkSubnet = assertNoSubnetConflict, decrypt = value => dpapi(value, true), checkPort = availablePort } = {}) {
+    super();
     Object.assign(this, { binDir, dataDir, spawnChild, runCommand, checkSubnet, decrypt, checkPort }); this.child = null; this.state = '未启动';
   }
   status() { return { owned: !!this.child, pid: this.child?.pid, state: this.state, version: '2.6.4', rpcLoopbackOnly: true, lastExit:this.lastExit || null }; }
@@ -35,8 +37,15 @@ export class EasyTierManager {
       '--rpc-portal', `127.0.0.1:${et.rpcPort}`, '--peers', ...et.peers, '--console-log-level', 'error', '--file-log-level', 'off'],
       { windowsHide: true, cwd: this.dataDir, env: { ...env, ET_NETWORK_SECRET: secret }, stdio: 'ignore' });
     this.child = child; this.signature = signature; this.state = '启动中'; this.rpcPort = et.rpcPort; this.lastExit = null;
-    child.on('error', () => { if (this.child === child) { this.child = null; this.state = '启动失败，请检查管理员权限和原生库'; } });
-    child.on('exit', (code, signal) => { if (this.child === child) { this.child = null; this.lastExit = {code:Number.isInteger(code)?code:null,signal:typeof signal==='string'?signal:null}; this.state = '已退出，请检查权限或配置'; } });
+    const lost = (state, code, signal) => {
+      if (this.child !== child) return; // stop() clears ownership before terminating a child.
+      this.child = null;
+      this.lastExit = {code:Number.isInteger(code) ? code : null, signal:typeof signal === 'string' ? signal : null};
+      this.state = state;
+      this.emit('unexpectedExit');
+    };
+    child.on('error', () => lost('启动失败，请检查管理员权限和原生库'));
+    child.on('exit', (code, signal) => lost('已退出，请检查权限或配置', code, signal));
     return this.status();
   }
   async node() {

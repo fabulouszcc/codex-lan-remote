@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
+import { DesktopNativeClient } from '../server/desktop-native.mjs';
 import {pendingQuestions} from '../server/user-questions.mjs';
 
 class Client extends EventEmitter {
@@ -120,6 +121,41 @@ test('one chat revision gap repairs only that subscription while another chat st
   await new Promise(resolve=>setTimeout(resolve,20));assert.equal(reconnects,0);assert.equal(bridge.snapshot().find(row=>row.id==='busy').ready,true);
 });
 
+test('native repair republishes an identical snapshot and backs off after a second rejection', async t => {
+  t.mock.timers.enable({apis:['setTimeout', 'setInterval']});
+  const client = new DesktopNativeClient({idlePollMs: 60000});
+  client.connect = async () => { client.initialized = true; client.capabilities.start = true; };
+  client.read = async id => ({thread: {id, status: {type: 'idle'}}, turns: []});
+  const {bridge} = fixture([{id:'active'}, {id:'other'}], {clientFactory: () => client});
+  t.after(() => bridge.close());
+  const store = bridge.entries.get('active').store;
+  const apply = store.apply.bind(store);
+  let deliveries = 0;
+  store.apply = change => {
+    if (++deliveries <= 2) throw Error('snapshot rejected');
+    return apply(change);
+  };
+  await bridge.connect();
+  const other = client.subscriptions.get('other');
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  assert.equal(deliveries, 1);
+  assert.equal(bridge.snapshot()[0].historyReady, true);
+  assert.equal(bridge.snapshot()[0].ready, false);
+  await tick(250);
+  assert.equal(deliveries, 2);
+  await tick(1000);
+  assert.equal(deliveries, 2);
+  assert.equal(bridge.snapshot()[0].writable, false);
+  await tick(8750);
+  assert.equal(deliveries, 3);
+  assert.equal(bridge.snapshot()[0].ready, true);
+  assert.equal(bridge.snapshot()[0].writable, true);
+  assert.equal(client.subscriptions.get('other'), other);
+});
+
 test('slow model discovery does not delay fetching the live complete history', async t => {
   const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());let release;
   client.readModelSettings=()=>new Promise(resolve=>{release=resolve;});
@@ -179,6 +215,98 @@ function fixture(threads, options = {}) {
   const bridge = new DesktopBridge(threads, { clientFactory: () => client, historyReader, ...options });
   return { client, bridge };
 }
+test('legacy steering rejects missing or stale targets and rechecks the owner after a read', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  let revision = 1;
+  const show = (turnId,status='inProgress') => client.emit('threadState',{conversationId:'active',
+    change:{type:'snapshot',revision:++revision,conversationState:{turns:[{turnId,status,items:[]}]}}});
+  const sent = [];
+  client.steerTurn = async (id,text,options)=>sent.push({id,text,options});
+  const send = turnId => bridge.command('active',{op:'steer',text:'extra',turnId});
+  show('A');
+  await assert.rejects(send(undefined),{notDelivered:true,message:/更新手机/});
+  show('B');
+  await assert.rejects(send('A'),{notDelivered:true,message:/任务已变化/});
+  client.loadHistory = async (thread,owner)=>{
+    assert.equal(thread,'active');
+    assert.equal(owner,'owner');
+    show('C');
+  };
+  await assert.rejects(send('B'),{notDelivered:true,message:/任务已变化/});
+  client.loadHistory = async ()=>show('C','completed');
+  await assert.rejects(send('C'),{notDelivered:true,message:/任务已变化/});
+  assert.deepEqual(sent,[]);
+  show('D');
+  client.loadHistory = async ()=>{};
+  assert.equal((await send('D')).accepted,true);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].options.expectedTurnId,'D');
+});
+
+test('start marks preflight failures as unsent but leaves ambiguous writes unconfirmed', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  const start = extra => bridge.command('active',{op:'start',text:'next',...extra});
+  await assert.rejects(start(),{notDelivered:true,message:/尚未就绪/});
+  client.connectionMode = 'native';
+  await bridge.connect();
+  bridge.historyReader.models = async ()=>{throw Error('catalog offline');};
+  await assert.rejects(start({model:'demo',effort:'high'}),{notDelivered:true,message:/catalog offline/});
+  client.startTurn = async (id,text,options)=>{
+    assert.equal(options.expectIdle,true);
+    throw Error('lost receipt');
+  };
+  await assert.rejects(start(),error=>error.message==='lost receipt' && error.notDelivered!==true);
+});
+
+test('offline history replaces a partial native turn and survives the first reconnect snapshot', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  client.connectionMode='native';
+  const show = (turnId,items) => client.emit('threadState',{conversationId:'active',change:{
+    type:'snapshot',revision:1,conversationState:{turns:[{turnId,status:'inProgress',items}]}}});
+  client.followThread = async ()=>show('A',[
+    {type:'userMessage',id:'prompt',content:[{type:'text',text:'local prompt'}]},
+    {type:'commandExecution',id:'tool',status:'inProgress',command:'check'},
+    {type:'agentMessage',id:'reply',text:'partial'}
+  ]);
+  await bridge.connect();
+  client.emit('disconnected');
+  const final = {id:'A',status:'completed',agentMessages:['full reply'],completedAtMs:1234,
+    timeline:[{id:'tool',type:'tool',toolType:'commandExecution',status:'completed',output:'ok'},
+      {id:'reply',type:'message',text:'full reply'}],
+    toolResults:[{id:'tool',type:'commandExecution',status:'completed',exitCode:0}]};
+  bridge.historyReader.turns = async ()=>[...stored,final,{id:'B',status:'completed',input:'next'}];
+  await bridge.loadPersisted(bridge.entries.get('active'),true);
+  const [offline] = bridge.snapshot();
+  assert.equal(offline.historyReady,true);
+  assert.equal(offline.ready,false);
+  assert.equal(offline.writable,false);
+  assert.equal(offline.activeTurnId,'');
+  assert.equal(offline.activity,undefined);
+  assert.deepEqual(offline.turns.map(t=>t.id),['saved-turn','A','B']);
+  const turn = offline.turns[1];
+  assert.equal(turn.status,'completed');
+  assert.equal(turn.completedAtMs,1234);
+  assert.equal(turn.input,'local prompt');
+  assert.deepEqual(turn.agentMessages,['full reply']);
+  assert.deepEqual(turn.timeline.map(row=>row.id),['prompt','tool','reply']);
+  assert.deepEqual(turn.toolResults,final.toolResults);
+  assert.equal(turn.timeline[1].output,'ok');
+  await assert.rejects(bridge.command('active',{op:'steer',turnId:'A',text:'ignore'}),{notDelivered:true});
+  client.followThread = async ()=>show('C',[{id:'latest',type:'agentMessage',text:'new live'}]);
+  await bridge.connect();
+  const [online] = bridge.snapshot();
+  assert.equal(online.writable,true);
+  assert.equal(online.activeTurnId,'C');
+  assert.deepEqual(online.turns.map(t=>t.id),['saved-turn','A','B','C']);
+  assert.deepEqual(online.turns[1].agentMessages,['full reply']);
+  assert.equal(online.turns[1].status,'completed');
+  assert.deepEqual(online.turns[3].agentMessages,['new live']);
+});
+
 test('initial subscription loads history without sending a model message and retains text over thin snapshots', async t => {
   const { bridge, client } = fixture([{ id: 'active' }]); t.after(() => bridge.close());
   await bridge.connect(); const snapshot = bridge.snapshot()[0];

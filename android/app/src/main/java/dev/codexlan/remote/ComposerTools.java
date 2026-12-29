@@ -22,7 +22,7 @@ final class ComposerTools {
     private final Runnable changed;
     private final Consumer<String> command;
     private final UiPalette palette;
-    private final Map<String,ComposerDraft> drafts=new HashMap<>();
+    private final Map<String,ComposerDraft> drafts;
     private final Map<String,String> progress=new HashMap<>();
     private final Set<String> reading=new HashSet<>();
     private LinearLayout chips,options;
@@ -34,8 +34,9 @@ final class ComposerTools {
     private JSONObject thread;
     private final List<ComposerDraft.Skill> skills=new ArrayList<>();
 
-    ComposerTools(Activity activity,ExecutorService worker,Runnable changed,Consumer<String> command){
+    ComposerTools(Activity activity,ExecutorService worker,Runnable changed,Consumer<String> command, ChatDrafts book){
         this.activity=activity;this.worker=worker;this.changed=changed;this.command=command;
+        drafts=book.extras;
         palette=UiPalette.of(activity);
     }
     private int dp(int v){return Math.round(activity.getResources().getDisplayMetrics().density*v);}
@@ -62,18 +63,12 @@ final class ComposerTools {
     }
     void save(Bundle state){
         state.putString("pickerChat",picker);
-        Bundle rows=new Bundle();
-        for(Map.Entry<String,ComposerDraft> e:drafts.entrySet())if(!e.getValue().empty())try{
-            rows.putString(e.getKey(),e.getValue().json().toString());
-        }catch(Exception ignored){}
-        state.putBundle("composerExtras",rows);
     }
     void restore(Bundle state){
         picker=state.getString("pickerChat","");
-        Bundle rows=state.getBundle("composerExtras");
-        if(rows!=null)for(String k:rows.keySet())try{drafts.put(k,ComposerDraft.restore(new JSONObject(rows.getString(k))));}
-        catch(Exception ignored){}
     }
+    void redrawDraft(){renderChips();}
+    boolean readingFiles(){return !reading.isEmpty();}
     void pick(String chat,boolean images){
         if(chat.isEmpty()||busy||reading(chat)){toast("请稍后再选择文件");return;}
         picker=chat;

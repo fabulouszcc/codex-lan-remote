@@ -445,9 +445,51 @@ test('an uncertain desktop press never falls back or retries with another operat
 test('a desktop answer received during form lookup cancels fallback', async t => {
   const {bridge,accept,submit,read,sent} = await desktopQuestion(t,'unavailable');
   bridge.submitForm = async ()=>{accept(); return 'unavailable';};
-  await assert.rejects(submit(),/已处理|已变化/);
+  await assert.rejects(submit(),{notDelivered:true,message:/已处理|已变化/});
   assert.deepEqual(read().questions,[]);
   assert.deepEqual(sent,[]);
+});
+
+test('native steering refuses an upload whose turn changed before the next scheduled poll', async t => {
+  const {view,bridge,sent,refresh} = await native(t);
+  const steer = turnId=>bridge.command('chat',{op:'steer',text:'extra',turnId});
+  await assert.rejects(steer(),{notDelivered:true,message:/更新手机/});
+  view.turns[0].id='B';
+  await assert.rejects(steer('turn'),{notDelivered:true,message:/任务已变化/});
+  await refresh();
+  await assert.rejects(steer('turn'),{notDelivered:true,message:/任务已变化/});
+  assert.deepEqual(sent,[]);
+  assert.equal((await steer('B')).accepted,true);
+  assert.equal(sent.length,1);
+});
+
+test('unavailable desktop form and a failed pre-send read unlock the answer without replay', async t => {
+  const {submit,client,sent,read,forms} = await desktopQuestion(t,'unavailable');
+  const load = client.loadHistory.bind(client);
+  let reads=0;
+  client.loadHistory = async id=>{
+    if (++reads===2) throw Error('read failed before fallback');
+    return load(id);
+  };
+  await assert.rejects(submit(),{message:/read failed/,notDelivered:true});
+  assert.equal(sent.length,0);
+  assert.equal(forms.length,1);
+  assert.equal(read().questions[0].submitting,false);
+  assert.equal((await submit()).delivery,'delegation');
+  assert.equal(sent.length,1);
+});
+
+test('a changed turn at the final native answer check cannot receive the old reply', async t => {
+  const {client,view,submit,sent,read} = await desktopQuestion(t,'unavailable');
+  const load=client.loadHistory.bind(client);
+  let reads=0;
+  client.loadHistory = async id=>{
+    await load(id);
+    if (++reads===2) view.turns[0].id='different-turn';
+  };
+  await assert.rejects(submit(),{notDelivered:true,message:/任务已变化/});
+  assert.deepEqual(sent,[]);
+  assert.equal(read().questions[0].submitting,false);
 });
 
 test('an unavailable form delegates once after rechecking, then dismisses the completed turn on its echo', async t => {

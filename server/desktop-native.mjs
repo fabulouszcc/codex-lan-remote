@@ -98,11 +98,21 @@ export class DesktopNativeClient extends EventEmitter {
       if (this.closed) throw Error('桌面连接已关闭');
       try {
         await this.open(pipePath);
-        this.connectionNotice = '已找到电脑端，请在 Codex 窗口打开聊天，插件会自动重试。';
+        this.connectionNotice = '正在连接 Codex 桌面服务，请稍候。';
         // Renderer discovery may take 10 s even on an open socket. Keep the
         // short socket-open deadline for stale endpoints on both platforms.
         const discoveryMs = Math.min(this.timeoutMs, 11000);
-        const { tools } = await this.request('tools/list', { threadStartKind: 'all' }, discoveryMs);
+        let tools;
+        try {
+          ({ tools } = await this.request('tools/list', { threadStartKind: 'all' }, discoveryMs));
+        } catch (failure) {
+          // Discovery happens before any thread is selected. Opening another
+          // chat cannot resolve a failed connection to the desktop host.
+          this.connectionNotice = this.platform === 'darwin'
+            ? 'Mac 未接通 Codex 桌面，正在重试。若持续失败，请从 Codex 前台恢复手机连接。'
+            : '尚未接通桌面服务，正在重试。请保持 Codex 窗口打开。';
+          throw failure;
+        }
         const has = name => Array.isArray(tools) && tools.some(tool => tool.namespace === 'codex_app' && tool.name === name);
         if (!has('read_thread')) {
           this.connectionNotice = '电脑端未提供会话读取接口，请检查 Codex 版本和登录状态。';
@@ -308,7 +318,7 @@ export class DesktopNativeClient extends EventEmitter {
     this.metadata.delete(threadId);
   }
 
-  async send(threadId, text, { model, effort, attachments, skill } = {}) {
+  async prepareSend(threadId, text, { model, effort, attachments, skill, expectedTurnId, expectIdle } = {}) {
     if (!this.controlThreadIds.has(threadId)) throw Error('Control is not enabled for this thread');
     if (!this.initialized || !this.capabilities.start) throw Error('当前桌面未开放发送，请在电脑处理');
     if (typeof text !== 'string' || (!text.trim() && !attachments?.length && !skill)) throw Error('消息不能为空');
@@ -320,13 +330,26 @@ export class DesktopNativeClient extends EventEmitter {
       if (!this.capabilities.model || !limits || typeof model !== 'string' || !model.trim()
         || typeof effort !== 'string' || !effort.trim() || (limits.models && !limits.models.has(model))
         || (limits.efforts && !limits.efforts.has(effort))) throw Error('桌面未提供所选模型或思考强度');
-      // One desktop tool handles both starts and steering. A desktop turn
-      // may have begun since the last idle poll, so check again before send.
-      const { thread } = await this.read(threadId, false);
-      if (thread.status?.type === 'active') throw Error('聊天已开始处理新任务，请等待完成后再切换模型');
       args.model = model;
       args.thinking = effort;
     }
+    // The native tool accepts only a thread ID. Verify the exact destination
+    // after uploads and queue waits, as close to dispatch as the host allows.
+    if (expectedTurnId !== undefined) {
+      const { turns } = await this.read(threadId);
+      if (!expectedTurnId || turns?.[0]?.id !== expectedTurnId || turns[0].status !== 'inProgress')
+        throw Error('任务已变化，消息未发送，请核对当前任务');
+    } else if (expectIdle || model !== undefined) {
+      const { thread } = await this.read(threadId, false);
+      if (thread.status?.type === 'active') throw Error('聊天已开始处理新任务，消息未发送');
+    }
+    return args;
+  }
+
+  async send(threadId, text, options) {
+    let args;
+    try { args = await this.prepareSend(threadId, text, options); }
+    catch (error) { throw Object.assign(error, { notDelivered:true }); }
     const result = await this.call('send_message_to_thread', args, threadId);
     if (result.threadId !== threadId) throw Error('桌面发送回执未确认，请刷新核对，勿自动重发');
     void this.refresh(threadId).catch(() => {});

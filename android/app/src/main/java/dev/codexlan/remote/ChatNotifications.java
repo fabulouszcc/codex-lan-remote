@@ -22,11 +22,13 @@ final class ChatNotifications {
     private final NotificationManager manager;
     static final int BACKGROUND_ID = 8;
     private final String computer;
+    private final LiveTaskNotifications live;
     private volatile String name;
     private final Set<String> posted = new HashSet<>(), pendingTags = new HashSet<>();
     ChatNotifications(Context context, String fingerprint, String name) {
         this.context = context; computer = fingerprint; this.name = name;
         manager = context.getSystemService(NotificationManager.class);
+        live = new LiveTaskNotifications(context, this::open);
         NotificationChannel background = new NotificationChannel("chat_connection", "后台同步运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);
         background.setDescription("可单独关闭此类别，保留连接成功、审批和任务完成提醒。");
         background.setShowBadge(false);
@@ -75,6 +77,7 @@ final class ChatNotifications {
             .setAutoCancel(true).setTimeoutAfter(4000).setOnlyAlertOnce(true).setShowWhen(false).build());
     }
     void disconnected() {
+        live.update(null, name);
         manager.cancel("connected:" + computer, 1);
         for (String tag : pendingTags) { manager.cancel(tag, 1); posted.remove(tag); } pendingTags.clear();
     }
@@ -83,6 +86,7 @@ final class ChatNotifications {
     boolean update(JSONObject previous, JSONObject current) throws Exception {
         if (!computer.equals(current.optString("computer"))) return false;
         if (!manager.areNotificationsEnabled()) { disconnected(); return false; }
+        live.update(current, name);
         boolean changed = false;
         JSONArray alerts = MobileState.alerts(previous, current); Set<String> active = new HashSet<>();
         for (int i = 0; i < alerts.length(); i++) {
@@ -92,7 +96,7 @@ final class ChatNotifications {
                 changed = true;
                 manager.notify(tag, 1, new Notification.Builder(context, resultChannel(context)).setSubText(name).setSmallIcon(android.R.drawable.stat_notify_chat)
                     .setContentTitle("quota".equals(alert.optString("failureReason"))?"Codex 额度不足，任务已中断":"rateLimit".equals(alert.optString("failureReason"))?"Codex 请求受限，任务已中断":"contextLimit".equals(alert.optString("failureReason"))?"Codex 上下文已满，任务已中断":alert.getString("status").equals("completed") ? "Codex 任务已完成" : "Codex 任务失败")
-                    .setContentText("quota".equals(alert.optString("failureReason"))?"请检查账号额度或服务商余额，点击查看聊天":"点击查看对应聊天").setContentIntent(open(thread)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
+                    .setContentText(name + ("quota".equals(alert.optString("failureReason"))?" · 请检查账号额度，点击查看聊天":" · 点击查看对应聊天")).setContentIntent(open(thread)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
             } else if ("question".equals(alert.optString("kind")) || "attention".equals(alert.optString("kind"))) {
                 JSONObject request = alert.getJSONObject("request");
                 String kind = alert.getString("kind");

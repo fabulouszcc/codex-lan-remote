@@ -41,4 +41,20 @@ final class NextTurnModels {
         return choice;
     }
     void accepted(String key,Choice sent){if(sent!=null)choices.remove(key,sent);}
+    JSONObject snapshot(String computer) throws Exception {
+        JSONObject out=new JSONObject();
+        String prefix=computer+":";
+        for(Map.Entry<String,Choice> entry:choices.entrySet())if(entry.getKey().startsWith(prefix)){
+            Choice value=entry.getValue();
+            out.put(entry.getKey().substring(prefix.length()),new JSONObject().put("model",value.model).put("effort",value.effort));
+        }
+        return out;
+    }
+    void restore(String computer,JSONObject source) throws Exception {
+        for(java.util.Iterator<String> ids=source.keys();ids.hasNext();){
+            String id=ids.next();
+            JSONObject row=source.getJSONObject(id);
+            select(computer+":"+id,new Choice(row.getString("model"),row.getString("effort")));
+        }
+    }
 }

@@ -16,15 +16,26 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 
 final class RemoteApi {
-    static final class ApiException extends Exception {final int status;ApiException(int status,String message){super(message);this.status=status;}}
+    static final class ApiException extends Exception {
+        final int status;
+        final boolean notDelivered;
+        ApiException(int status,String message){this(status,message,false);}
+        ApiException(int status,String message,boolean notDelivered){super(message);this.status=status;this.notDelivered=notDelivered;}
+    }
     final String address;
     final String fingerprint;
     volatile String token;
+    private final boolean easytier;
+    volatile Object forwardGeneration;
     private final SSLContext ssl;
     private final javax.net.ssl.SSLSocketFactory socketFactory;
     private final javax.net.ssl.HostnameVerifier verifier;
     private final Set<HttpsURLConnection> connections = ConcurrentHashMap.newKeySet();
     RemoteApi(String address, String fingerprint, String token) throws Exception {
+        this(address,fingerprint,token,false);
+    }
+    RemoteApi(String address, String fingerprint, String token,boolean easytier) throws Exception {
+        this.easytier=easytier;
         URI uri = new URI(address.trim());
         if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null || !(uri.getPath().isEmpty() || uri.getPath().equals("/"))) throw new Exception("请输入 https://电脑IP:端口");
         this.address = address.trim().replaceAll("/+$", "");
@@ -46,9 +57,33 @@ final class RemoteApi {
         socketFactory=ssl.getSocketFactory();
         verifier=(host,session)->{try{return matches(session.getPeerCertificates()[0]);}catch(Exception e){return false;}};
     }
-    private RemoteApi(RemoteApi owner){address=owner.address;fingerprint=owner.fingerprint;token=owner.token;ssl=owner.ssl;socketFactory=owner.socketFactory;verifier=owner.verifier;}
+    private RemoteApi(RemoteApi owner){easytier=owner.easytier;address=owner.address;fingerprint=owner.fingerprint;token=owner.token;ssl=owner.ssl;socketFactory=owner.socketFactory;verifier=owner.verifier;}
     // Share TLS sessions and connection-pool identity, with independent cancellation.
     RemoteApi readChannel(){return new RemoteApi(this);}
+    void prepareAddress() throws java.io.IOException {
+        if(easytier)EasyTierService.channel(fingerprint,address,true);
+    }
+    private HttpsURLConnection connect(String path)throws Exception {
+        // A loopback forward carries end-to-end TLS. Credentials are usable only
+        // after the same pinned gateway certificate passes the existing checks.
+        boolean pairing=token==null && ("/v1/info".equals(path) || "/v1/pair".equals(path));
+        EasyTierLinks links=easytier?EasyTierService.channel(fingerprint,address,pairing):null;
+        forwardGeneration=links==null?null:links.generation;
+        HttpsURLConnection c;
+        if(links!=null){
+            String target=EasyTierLinks.target(links.profile,address);
+            int local=links.port(fingerprint,target);
+            if(local==0)throw new java.io.IOException("应用内连接已更新，请重试");
+            c=(HttpsURLConnection)new URL("https","127.0.0.1",local,path)
+                    .openConnection(java.net.Proxy.NO_PROXY);
+        }else c=(HttpsURLConnection)new URL(address+path).openConnection();
+        c.setSSLSocketFactory(socketFactory);
+        c.setHostnameVerifier(verifier);
+        c.setInstanceFollowRedirects(false);
+        connections.add(c);
+        return c;
+    }
+
     private boolean matches(java.security.cert.Certificate cert) throws Exception {
         byte[] expected = new byte[32];
         for (int i = 0; i < 32; i++) expected[i] = (byte) Integer.parseInt(fingerprint.substring(i * 2, i * 2 + 2), 16);
@@ -58,13 +93,9 @@ final class RemoteApi {
         return call(method,path,body,operationId,8000,30000);
     }
     JSONObject call(String method, String path, JSONObject body, String operationId,int connectTimeout,int readTimeout) throws Exception {
-        HttpsURLConnection connection = (HttpsURLConnection) new URL(address + path).openConnection();
-        connections.add(connection);
+        HttpsURLConnection connection=connect(path);
         try {
-            connection.setSSLSocketFactory(socketFactory);
-            // Identity is the explicitly pinned certificate; IP addresses may change across networks.
-            connection.setHostnameVerifier(verifier);
-            connection.setConnectTimeout(connectTimeout); connection.setReadTimeout(readTimeout); connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(connectTimeout); connection.setReadTimeout(readTimeout);
             connection.setRequestMethod(method); connection.setRequestProperty("Accept", "application/json");
             if (token != null && !token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
             if (operationId != null) connection.setRequestProperty("Idempotency-Key", operationId);
@@ -86,7 +117,7 @@ final class RemoteApi {
             while ((read = input.read(buffer)) != -1) { if (bytes.size() + read > 8 * 1024 * 1024) throw new Exception("返回内容过大"); bytes.write(buffer, 0, read); }
         }
         JSONObject result = new JSONObject(bytes.toString("UTF-8"));
-        if (status != 200) throw new ApiException(status,result.optString("error", "请求失败（" + status + "）"));
+        if (status != 200) throw new ApiException(status,result.optString("error", "请求失败（" + status + "）"),Boolean.TRUE.equals(result.opt("notDelivered")));
         return result;
     }
     private static String attachmentPath(String threadId)throws Exception {
@@ -94,12 +125,8 @@ final class RemoteApi {
     }
     String upload(String threadId, ComposerDraft.File file,InputStream input,long budget,java.util.function.LongConsumer progress)throws Exception{
         String path=attachmentPath(threadId)+"&name="+java.net.URLEncoder.encode(file.name,"UTF-8");
-        HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();
-        connections.add(connection);
+        HttpsURLConnection connection=connect(path);
         try{
-            connection.setSSLSocketFactory(socketFactory);
-            connection.setHostnameVerifier(verifier);
-            connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(8000);
             connection.setReadTimeout(60000);
             connection.setRequestMethod("POST");
@@ -125,9 +152,9 @@ final class RemoteApi {
     }
     byte[] file(String threadId,String id) throws Exception {
         String path="/v1/file?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8")+"&id="+java.net.URLEncoder.encode(id,"UTF-8");
-        HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
+        HttpsURLConnection connection=connect(path);
         try{
-            connection.setSSLSocketFactory(socketFactory);connection.setHostnameVerifier(verifier);connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(60000);connection.setRequestProperty("Authorization","Bearer "+token);
+            connection.setConnectTimeout(8000);connection.setReadTimeout(60000);connection.setRequestProperty("Authorization","Bearer "+token);
             int status=connection.getResponseCode();
             if(status!=200){try(InputStream input=connection.getErrorStream()){ByteArrayOutputStream bytes=new ByteArrayOutputStream();if(input!=null){byte[] block=new byte[1024];int count;while(bytes.size()<4096&&(count=input.read(block,0,Math.min(block.length,4096-bytes.size())))!=-1)bytes.write(block,0,count);}throw new Exception(new JSONObject(bytes.toString("UTF-8")).optString("error","文件读取失败"));}}
             if(connection.getContentLengthLong()>32*1024*1024)throw new Exception("文件超过 32 MB");

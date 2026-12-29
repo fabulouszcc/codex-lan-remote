@@ -12,6 +12,7 @@ const sourceFiles = [
   'desktop/mcp.mjs', 'desktop/open.mjs', 'desktop/pairing.mjs', 'desktop/runtime.mjs', 'desktop/version.mjs',
   'desktop/web/app.js', 'desktop/web/index.html', 'desktop/web/style.css',
   'server/answered-form.mjs', 'server/auto-title.mjs', 'server/mobile-attachments.mjs', 'server/mobile-skills.mjs',
+  'server/desktop-predictions.mjs', 'scripts/read-prediction-macos.swift',
   'server/desktop-activities.mjs', 'scripts/read-activity-macos.swift',
   'server/account-usage.mjs', 'server/chat-creator.mjs', 'server/chat-files.mjs', 'server/desktop-binary.mjs',
   'server/desktop-bridge.mjs', 'server/desktop-client.mjs', 'server/desktop-ipc.mjs', 'server/desktop-native.mjs',
@@ -62,7 +63,8 @@ async function source(relative) {
 export async function buildMacDesktop(output = join(root, '.local', 'releases', 'macos')) {
   if (process.platform !== 'darwin') throw Error('请在 macOS 上构建');
   if (process.versions.node.split('.')[0] !== '24') throw Error('请使用 Node.js 24 构建');
-  const { version } = JSON.parse(await source(plugin + '/.codex-plugin/plugin.json'));
+  const manifest = JSON.parse(await source(plugin + '/.codex-plugin/plugin.json'));
+  const { version } = manifest;
   if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) throw Error('插件版本无效');
   const qr = await source('node_modules/qrcode-generator/dist/qrcode.js').catch(error => {
     if (error.code === 'ENOENT') throw Error('缺少 qrcode-generator，请先运行 npm ci');
@@ -90,28 +92,28 @@ export async function buildMacDesktop(output = join(root, '.local', 'releases', 
       await put(plugin + '/' + file, launcher ? bytes.toString().replaceAll('\r\n','\n') : bytes, launcher ? 0o755 : 0o644);
     }
     await put('README.md', await source('docs/macOS电脑端使用指南.md'));
+    const installer = await source('scripts/install-desktop-macos.sh');
+    await put('安装到 Codex.command', installer.toString().replaceAll('\r\n', '\n'), 0o755);
     await put('打开手机连接设置.command', command('open'), 0o755);
+    await put('恢复手机实时连接.command', command('resume'), 0o755);
     await put('停止手机连接后台.command', command('stop'), 0o755);
     await put('.agents/plugins/marketplace.json', await source('desktop/marketplace.json'));
     await put(plugin + '/.codex-plugin/plugin.json', json({
-      name: 'codex-lan-desktop', version, description: '在 Mac 上管理手机连接、配对及授权，支持局域网及已有组网。',
-      author: { name: 'Codex LAN Remote' }, mcpServers: './.mcp.json', skills: './skills',
-      extensions: { 'com.openai': { onboardingSkill: './skills/phone-settings/SKILL.md' } },
-      requires_local_executor: true,
-      interface: { displayName: '手机连接', shortDescription: 'Mac 手机远控与连接设置',
-        longDescription: '管理局域网与现有组网连接、配对和手机授权。', defaultPrompt: ['打开手机连接设置，在 Codex 右侧面板显示设置页面。'], brandColor: '#99E6C5' }
+      ...manifest,
+      description: '在 Mac 上管理手机连接、配对和设备授权，支持局域网和已有 EasyTier。',
+      interface: {
+        ...manifest.interface,
+        shortDescription: 'Mac 手机远控与连接设置',
+        longDescription: '在 Codex 右侧打开设置，配对手机、管理网络或检查桌面聊天状态。开启「随 Codex 启动」开关后，Codex 加载插件时会自动恢复已保存的连接。'
+      }
     }));
     await put(plugin + '/.mcp.json', json({ mcpServers: { phone_connection: {
-      command: '/bin/sh', args: ['./scripts/launch-macos.sh', 'mcp'], cwd: '${PLUGIN_ROOT}',
+      command: '/bin/sh', args: ['./scripts/launch-macos.sh', 'mcp'], cwd: '.',
       env_vars: ['HOME', 'PATH', 'TMPDIR', 'CODEX_HOME', 'CODEX_LAN_DATA_DIR', 'CODEX_LAN_MANAGER_PORT', 'CODEX_MCP_NODE_PATH'],
       startup_timeout_sec: 30, tool_timeout_sec: 60
     } } }));
     await put(plugin + '/skills/phone-settings/SKILL.md', await source(plugin + '/skills/phone-settings/SKILL.md'));
-    await put(plugin + '/skills/phone-settings/agents/openai.yaml', `interface:
-  display_name: "手机连接设置"
-  short_description: "打开 Mac 手机连接设置，管理网络、配对和设备授权"
-  default_prompt: "使用 $phone-settings 在当前 Codex 右侧打开手机连接设置。"
-`);
+    await put(plugin + '/skills/phone-settings/agents/openai.yaml', await source(plugin + '/skills/phone-settings/agents/openai.yaml'));
     await put(plugin + '/desktop/web/qrcode.js', qr);
     await put(plugin + '/licenses/qrcode-LICENSE.txt', qrLicense);
     await put(plugin + '/licenses/SOURCES.txt', 'qrcode-generator 2.0.4 (MIT)\nhttps://registry.npmjs.org/qrcode-generator/-/qrcode-generator-2.0.4.tgz\n');

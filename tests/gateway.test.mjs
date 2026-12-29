@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import https from 'node:https';
@@ -321,4 +322,81 @@ test('uploads are authenticated, file handles never cross devices or chats and r
   assert.equal((await remove(other)).status,403);
   assert.equal((await remove(auth)).status,200);
   assert.equal((await remove(auth)).status,403);
+});
+
+test('paired devices can verify delivery without exposing prompts or another phone’s operations', async t => {
+  const f = await fixture(t), token = await f.pair(), other = await f.pair();
+  const id='phone-receipt-test-0001', path='/v1/receipt?id='+id;
+  const headers={authorization:'Bearer '+token,'idempotency-key':id};
+  const command={op:'start',text:'must not appear in receipt',threadId:'allowed-chat'};
+  let finish,entered;
+  const started=new Promise(resolve=>{entered=resolve;});
+  f.bridge.command=async()=>{entered();return new Promise(resolve=>{finish=resolve;});};
+  const post=f.request('POST','/v1/command',command,headers);
+  await started;
+  const get=async (hdr=headers)=> (await f.request('GET',path,undefined,hdr)).data;
+  assert.equal((await f.request('GET',path)).status,401);
+  assert.deepEqual(await get({authorization:'Bearer '+other}),{status:'unknown'});
+  assert.deepEqual(await get(),{status:'pending',op:'start',threadId:'allowed-chat'});
+  finish({accepted:true,text:command.text});assert.equal((await post).status,200);
+  assert.deepEqual(await get(),{status:'accepted',op:'start',threadId:'allowed-chat'});
+  await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+  assert.equal((await f.request('GET',path,undefined,headers)).status,401);
+});
+
+test('gateway keeps explicit refusals distinct from lost acknowledgements and validation errors', async t => {
+  const f=await fixture(t),token=await f.pair();
+  const command={threadId:'allowed-chat',op:'steer',text:'demo',turnId:'old'};
+  const headers={authorization:'Bearer '+token};
+  for (const [id,reason,expected] of [['mock-operation-refusal',true,'failed'],['mock-operation-timeout',false,'unknown']]) {
+    f.bridge.command=async()=>{throw Object.assign(Error('test-only'),{notDelivered:reason});};
+    const result=await f.request('POST','/v1/command',command,{...headers,'idempotency-key':id});
+    assert.equal(result.data.notDelivered===true,reason);
+    const receipt=await f.request('GET','/v1/receipt?id='+id,undefined,headers);
+    assert.equal(receipt.data.status,expected);
+  }
+  const invalid=await f.request('POST','/v1/command',{...command,text:''},{...headers,'idempotency-key':'mock-operation-validate'});
+  assert.equal(invalid.data.notDelivered,true);
+});
+
+test('long-lived gateway continues after 2000 operations, with per-device deduplication and protected uncertain receipts', async t => {
+  let now=1000;
+  const f=await fixture(t,{now:()=>now}),a=await f.pair(),b=await f.pair();
+  f.bridge.command=async(_id,cmd)=>{f.bridge.count++;if(cmd.text==='timeout')throw Error('unknown');return {accepted:true};};
+  const handle=f.gateway.server.listeners('request')[0];
+  const post=async (token,key,text='demo')=>{
+    const req=Readable.from([Buffer.from(JSON.stringify({op:'start',threadId:'allowed-chat',text}))]);
+    Object.assign(req,{method:'POST',url:'/v1/command',headers:{authorization:'Bearer '+token,
+      'idempotency-key':'test-operation-'+key,'content-type':'application/json'}});
+    let status;await handle(req,{writeHead(code){status=code;},end(){}});return status;
+  };
+  assert.equal(await post(a,'uncertain','timeout'),409);
+  assert.equal(await post(b,'device2'),200);
+  for(let index=0;index<2100;index++) assert.equal(await post(a,index),200);
+  assert.equal(await post(a,2099),200);
+  assert.equal(await post(a,'uncertain','timeout'),409);
+  assert.equal(await post(b,'device2'),200);
+  assert.equal(f.bridge.count,2102);
+  now+=25*60*60*1000;
+  const receipt=await f.request('GET','/v1/receipt?id=test-operation-2099',undefined,{authorization:'Bearer '+a});
+  assert.equal(receipt.data.status,'unknown');
+  assert.equal(await post(a,'uncertain','timeout'),409);
+  assert.equal(f.bridge.count,2102);
+});
+
+test('verified re-pair keeps the device slot and never merges two phones by name, even at capacity', async t => {
+  const f=await fixture(t),first=await f.pair(),other=await f.pair();
+  const again=async (replaceToken)=>{
+    const {code}=f.gateway.rotatePairing();
+    return f.request('POST','/v1/pair',{code,name:'小米测试',replaceToken});
+  };
+  assert.equal((await again(first)).data.token,first);
+  assert.equal(f.gateway.listDevices().length,2);
+  assert.ok(f.gateway.listDevices()[0].pairedAt);
+  assert.equal((await f.request('GET','/v1/state',undefined,{authorization:'Bearer '+other})).status,200);
+  for(let n=2;n<16;n++)assert.equal((await again()).status,200);
+  assert.equal((await again()).status,409);
+  assert.equal((await again(first)).status,200);
+  assert.equal(f.gateway.listDevices().length,16);
+  assert.equal(JSON.stringify(f.saved).includes(first),false);
 });

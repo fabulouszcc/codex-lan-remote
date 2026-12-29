@@ -11,13 +11,73 @@
 <body>
 <main>
   <header>
-    <div><h1>手机连接</h1><p id="computer">Codex LAN</p></div>
-    <span id="badge" class="badge">正在检查</span>
+    <div class="identity">
+      <svg class="symbol" width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M15 21H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1M12 21v4M8 25h7"/>
+        <rect x="18" y="12" width="10" height="15" rx="2.3"/><path d="M22 24.2h2"/>
+      </svg>
+      <div><h1>手机连接</h1><p id="computer">Codex LAN</p></div>
+    </div>
+    <span id="badge" class="badge" role="status">正在检查</span>
   </header>
   <div id="feedback" role="status" aria-live="polite"></div>
+  <section class="group overview" aria-label="连接概况">
+    <h2 id="headline">正在检查连接…</h2>
+    <dl class="health">
+      <div><dt>网卡</dt><dd id="adapterState">检查中</dd></div>
+      <div><dt>网关</dt><dd id="gatewayState">检查中</dd></div>
+      <div><dt>桌面</dt><dd id="desktopState">检查中</dd></div>
+      <div><dt>手机</dt><dd id="phoneState">检查中</dd></div>
+    </dl>
+    <div id="service" hidden>
+      <b id="activeMode"></b>
+      <small id="address"></small>
+    </div>
+    <small id="retryNotice" hidden></small>
+    <div class="scope">
+      <b id="activeScope"></b>
+      <small id="savedScope" hidden></small>
+      <details id="scopeDetails" hidden>
+        <summary>查看聊天范围</summary>
+        <small id="scopeList"></small>
+      </details>
+    </div>
+    <div id="configConflict" role="alert" hidden>
+      <b>其他窗口已更改设置</b>
+      <small>请选择如何处理本页的修改，确认后再保存。</small>
+      <div class="actions">
+        <button type="button" id="mergeConfig">保留我的修改</button>
+        <button type="button" id="reloadConfig">载入新设置</button>
+      </div>
+    </div>
+    <div class="overview-actions actions">
+      <button type="button" id="resume" class="primary" hidden disabled>启动已有连接</button>
+      <button type="button" id="diagnose" aria-expanded="false" aria-controls="diagnosis" disabled>一键诊断</button>
+      <button type="button" id="stop" hidden disabled>暂停连接</button>
+    </div>
+    <div id="diagnosis" aria-live="polite" hidden>
+      <b id="diagnosticTitle">连接诊断</b>
+      <small id="routeDetails"></small>
+      <small id="desktopStatus"></small>
+      <small id="phoneDetails"></small>
+      <p id="nextStep"></p>
+      <button type="button" id="checkAgain">重新检查</button>
+    </div>
+    <label id="followCodexRow" hidden>
+      <span>
+        <span class="startup-title"><strong id="followCodexLabel">随 Codex 启动</strong><span id="runMode"></span></span>
+        <small id="followCodexHint"></small>
+      </span>
+      <input id="followCodex" type="checkbox" role="switch" aria-labelledby="followCodexLabel" aria-describedby="runMode followCodexHint" disabled>
+    </label>
+    <label class="check" id="autoStartRow" hidden>
+      <span>登录 Windows 后自动恢复<small>保存设置后生效</small></span>
+      <input type="checkbox" id="autoStart" form="settings" role="switch">
+    </label>
+  </section>
   <form id="settings" autocomplete="off" novalidate>
     <section class="group connect">
-      <h2>配对手机</h2>
+      <h2>网络与配对</h2>
       <fieldset id="modes" disabled>
         <legend class="sr-only">连接方式</legend>
         <div class="tabs">
@@ -41,10 +101,7 @@
         <small id="modeHint"></small>
       </fieldset>
       <div class="checks">
-        <div class="line">
-          <div><b>桌面连接</b><small id="desktopStatus">正在检查桌面程序…</small></div>
-          <button id="locateBinary" type="button" hidden>设置路径</button>
-        </div>
+        <button id="locateBinary" type="button" hidden>未找到桌面程序，设置路径</button>
         <div class="line" id="permissionRow" hidden>
           <div><b>网络权限</b><small id="permissionHint"></small></div>
           <button id="permissions" type="button">打开系统设置</button>
@@ -71,7 +128,6 @@
       <div class="actions" id="mainActions">
         <button id="pair" type="button" class="primary" disabled>启用并生成二维码</button>
         <button id="pairWithEt" type="button" aria-describedby="pairHint" hidden disabled>入网并配对</button>
-        <button id="resume" type="button" hidden disabled>启动已有连接</button>
       </div>
       <small id="pairHint"></small>
       <div id="pairing" hidden>
@@ -103,7 +159,10 @@
           <label class="check" id="clearSecretRow" hidden><input id="clearSecret" type="checkbox">清除已保存的网络密钥</label>
         </fieldset>
         <label>桌面内置 Codex 程序<input id="codexBinary" spellcheck="false" placeholder="自动检测应用内置程序"></label>
-        <label class="check" id="autoStartRow" hidden><input id="autoStart" type="checkbox">登录 Windows 后自动恢复已保存的连接</label>
+        <label id="secondaryRow" hidden>局域网直连地址
+          <select id="lanHost" disabled aria-describedby="secondaryHint"></select>
+          <small id="secondaryHint">可同时使用 EasyTier 和局域网，两个入口共用远控端口。</small>
+        </label>
         <fieldset id="access">
           <legend>聊天范围</legend>
           <label class="check"><input id="allowSelectedChats" type="checkbox" checked>全部聊天</label>
@@ -118,10 +177,6 @@
     </section>
   </form>
   <section class="group">
-    <div class="line status" id="service" hidden>
-      <div><b id="activeMode">连接状态</b><small id="address"></small></div>
-      <button id="stop" type="button">停止连接</button>
-    </div>
     <h2>已配对设备</h2>
     <div id="devices"><small>正在读取设备…</small></div>
   </section>

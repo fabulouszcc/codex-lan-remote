@@ -1,0 +1,352 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 77;
+    objects = {
+        E00000000000000000000001 = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Mobile.xcconfig; sourceTree = "<group>"; };
+        A00000000000000000000001 = {
+            isa = PBXProject;
+            attributes = {
+                BuildIndependentTargetsInParallel = 1;
+                LastUpgradeCheck = 1600;
+                TargetAttributes = {
+                    A00000000000000000000002 = { CreatedOnToolsVersion = 16.0; };
+                    B00000000000000000000002 = { CreatedOnToolsVersion = 16.0; TestTargetID = A00000000000000000000002; };
+                };
+            };
+            buildConfigurationList = A00000000000000000000010;
+            compatibilityVersion = "Xcode 16.0";
+            developmentRegion = "zh-Hans";
+            hasScannedForEncodings = 0;
+            knownRegions = ("zh-Hans", en, Base);
+            mainGroup = A00000000000000000000003;
+            preferredProjectObjectVersion = 77;
+            productRefGroup = A00000000000000000000004;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A00000000000000000000002, B00000000000000000000002, C00000000000000000000002);
+        };
+        A00000000000000000000002 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A00000000000000000000011;
+            buildPhases = (A00000000000000000000007, A00000000000000000000008, A00000000000000000000009, C00000000000000000000020);
+            buildRules = ();
+            dependencies = (C00000000000000000000004);
+            fileSystemSynchronizedGroups = (A00000000000000000000005, C00000000000000000000001);
+            name = CodexLAN;
+            productName = CodexLAN;
+            productReference = A00000000000000000000006;
+            productType = "com.apple.product-type.application";
+        };
+        A00000000000000000000003 = {
+            isa = PBXGroup;
+            children = (E00000000000000000000001, A00000000000000000000005, B00000000000000000000005, C00000000000000000000001, C00000000000000000000005, A00000000000000000000004);
+            sourceTree = "<group>";
+        };
+        A00000000000000000000004 = {
+            isa = PBXGroup;
+            children = (A00000000000000000000006, B00000000000000000000006, C00000000000000000000006);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        A00000000000000000000005 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+        A00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = CodexLAN.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000008 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000009 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000010 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A00000000000000000000012, A00000000000000000000013, A00000000000000000000016);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A00000000000000000000011 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A00000000000000000000014, A00000000000000000000015, A00000000000000000000017);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A00000000000000000000012 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; ONLY_ACTIVE_ARCH = YES; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; };
+            name = Debug;
+        };
+        A00000000000000000000013 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; SWIFT_COMPILATION_MODE = wholemodule; VALIDATE_PRODUCT = YES; };
+            name = Release;
+        };
+        A00000000000000000000014 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = E00000000000000000000001;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = Info.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN";
+                INFOPLIST_KEY_NSCameraUsageDescription = "扫描电脑插件生成的配对二维码。";
+                INFOPLIST_KEY_NSLocalNetworkUsageDescription = "通过本地网络连接你配对的电脑并同步聊天。";
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = dev.codexlan.remote.ios;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Debug;
+        };
+        A00000000000000000000015 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = E00000000000000000000001;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = Info.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN";
+                INFOPLIST_KEY_NSCameraUsageDescription = "扫描电脑插件生成的配对二维码。";
+                INFOPLIST_KEY_NSLocalNetworkUsageDescription = "通过本地网络连接你配对的电脑并同步聊天。";
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = dev.codexlan.remote.ios;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Release;
+        };
+        A00000000000000000000017 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = E00000000000000000000001;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = Info.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN Test";
+                INFOPLIST_KEY_NSCameraUsageDescription = "扫描电脑插件生成的配对二维码。";
+                INFOPLIST_KEY_NSLocalNetworkUsageDescription = "通过本地网络连接你配对的电脑并同步聊天。";
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.codexlan.remote.ios.smoke.$(CODEX_LAN_FIXTURE_RUN)";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Smoke;
+        };
+        A00000000000000000000016 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                CODEX_LAN_FIXTURE_RUN = disabled;
+                SDKROOT = iphonesimulator;
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                ONLY_ACTIVE_ARCH = YES;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+            };
+            name = Smoke;
+        };
+        B00000000000000000000002 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B00000000000000000000011;
+            buildPhases = (B00000000000000000000007, B00000000000000000000008, B00000000000000000000009);
+            buildRules = ();
+            dependencies = (B00000000000000000000004);
+            fileSystemSynchronizedGroups = (B00000000000000000000005);
+            name = CodexLANUITests;
+            productName = CodexLANUITests;
+            productReference = B00000000000000000000006;
+            productType = "com.apple.product-type.bundle.ui-testing";
+        };
+        B00000000000000000000003 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = A00000000000000000000001;
+            proxyType = 1;
+            remoteGlobalIDString = A00000000000000000000002;
+            remoteInfo = CodexLAN;
+        };
+        B00000000000000000000004 = {
+            isa = PBXTargetDependency;
+            target = A00000000000000000000002;
+            targetProxy = B00000000000000000000003;
+        };
+        B00000000000000000000005 = { isa = PBXFileSystemSynchronizedRootGroup; path = UITests; sourceTree = "<group>"; };
+        B00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = CodexLANUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+        B00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000008 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000009 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000011 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B00000000000000000000012, B00000000000000000000013, B00000000000000000000014);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Smoke;
+        };
+        B00000000000000000000012 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = SmokeInfo.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                PRODUCT_BUNDLE_IDENTIFIER = dev.codexlan.remote.ios.uitests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+                TEST_TARGET_NAME = CodexLAN;
+            };
+            name = Debug;
+        };
+        B00000000000000000000013 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = SmokeInfo.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                PRODUCT_BUNDLE_IDENTIFIER = dev.codexlan.remote.ios.uitests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+                TEST_TARGET_NAME = CodexLAN;
+            };
+            name = Release;
+        };
+        B00000000000000000000014 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = SmokeInfo.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                PRODUCT_BUNDLE_IDENTIFIER = dev.codexlan.remote.ios.uitests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+                TEST_TARGET_NAME = CodexLAN;
+            };
+            name = Smoke;
+        };
+        C00000000000000000000001 = { isa = PBXFileSystemSynchronizedRootGroup; path = Shared; sourceTree = "<group>"; };
+        C00000000000000000000002 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = C00000000000000000000011;
+            buildPhases = (C00000000000000000000007, C00000000000000000000008, C00000000000000000000009);
+            buildRules = ();
+            dependencies = ();
+            fileSystemSynchronizedGroups = (C00000000000000000000001, C00000000000000000000005);
+            name = CodexActivity;
+            productName = CodexActivity;
+            productReference = C00000000000000000000006;
+            productType = "com.apple.product-type.app-extension";
+        };
+        C00000000000000000000003 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = A00000000000000000000001;
+            proxyType = 1;
+            remoteGlobalIDString = C00000000000000000000002;
+            remoteInfo = CodexActivity;
+        };
+        C00000000000000000000004 = { isa = PBXTargetDependency; target = C00000000000000000000002; targetProxy = C00000000000000000000003; };
+        C00000000000000000000005 = { isa = PBXFileSystemSynchronizedRootGroup; path = LiveActivity; sourceTree = "<group>"; };
+        C00000000000000000000006 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = CodexActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+        C00000000000000000000007 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        C00000000000000000000008 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        C00000000000000000000009 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        C00000000000000000000011 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (C00000000000000000000012, C00000000000000000000013, C00000000000000000000014);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        C00000000000000000000020 = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 13;
+            files = (C00000000000000000000021);
+            name = "Embed App Extensions";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        C00000000000000000000021 = { isa = PBXBuildFile; fileRef = C00000000000000000000006; settings = { ATTRIBUTES = (RemoveHeadersOnCopy,); }; };
+        C00000000000000000000012 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = ActivityInfo.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN";
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.codexlan.remote.ios.activity";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Debug;
+        };
+        C00000000000000000000013 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = ActivityInfo.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN";
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.codexlan.remote.ios.activity";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Release;
+        };
+        C00000000000000000000014 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 2;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = ActivityInfo.plist;
+                INFOPLIST_KEY_CFBundleDisplayName = "Codex LAN";
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                MARKETING_VERSION = 0.7.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.codexlan.remote.ios.smoke.$(CODEX_LAN_FIXTURE_RUN).activity";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Smoke;
+        };
+    };
+    rootObject = A00000000000000000000001;
+}

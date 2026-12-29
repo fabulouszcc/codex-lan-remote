@@ -32,11 +32,11 @@ public final class EasyTierProfile {
             if (value.trim().isEmpty()) continue;
             URI peer = new URI(value.trim());
             if (!java.util.Arrays.asList("tcp", "udp", "ws", "wss", "quic", "wg").contains(peer.getScheme()) || peer.getHost() == null || peer.getRawUserInfo() != null) throw new Exception("节点格式应为 tcp://主机:端口 或其他 EasyTier 协议地址");
-            // Routing transport packets back into their own TUN would create a loop.
+            // Bootstrap peers belong to the underlay, not the virtual subnet.
             if (peer.getHost().matches("[0-9.]+") && (ipv4(peer.getHost()) & mask) == network) throw new Exception("组网节点应填底层网络地址，不能填本虚拟子网内的地址");
         }
     }
-    private static long ipv4(String value) throws Exception {
+    static long ipv4(String value) throws Exception {
         String[] octets = value.split("\\.", -1); if (octets.length != 4) throw new Exception("IPv4 地址格式不正确");
         long ip = 0;
         for (String octet : octets) {
@@ -54,14 +54,24 @@ public final class EasyTierProfile {
         }
         return result.append('"').toString();
     }
-    public String toml() {
+    boolean usableHost(String host) {
+        try {
+            long ip = ipv4(host), network = ipv4(subnet);
+            return ip > network && ip < network + ((1L << (32 - prefix)) - 1)
+                && (dhcp || !address.equals(host));
+        } catch (Exception invalid) { return false; }
+    }
+    public String toml() { return toml(null); }
+    String toml(EasyTierLinks links) {
         StringBuilder config = new StringBuilder("instance_name = ").append(quote(INSTANCE))
             .append("\nhostname = \"codex-lan-android\"\ndhcp = ").append(dhcp);
         if (!dhcp) config.append("\nipv4 = ").append(quote(address + "/" + prefix));
-        config.append("\nlisteners = []\nrpc_portal = \"127.0.0.1:0\"\n[network_identity]\nnetwork_name = ").append(quote(name))
+        config.append("\nlisteners = []\n");
+        if (links != null) links.appendTo(config);
+        config.append("[network_identity]\nnetwork_name = ").append(quote(name))
             .append("\nnetwork_secret = ").append(quote(secret)).append('\n');
         for (String peer : peers.split("\\r?\\n")) if (!peer.trim().isEmpty()) config.append("\n[[peer]]\nuri = ").append(quote(peer.trim())).append('\n');
-        return config.append("\n[flags]\nenable_encryption = true\nenable_ipv6 = false\n").toString();
+        return config.append("\n[flags]\nno_tun = true\nuse_smoltcp = true\nenable_encryption = true\nenable_ipv6 = false\n").toString();
     }
     public EasyTierProfile assigned(org.json.JSONObject value) throws Exception {
         org.json.JSONObject raw = value.getJSONObject("address");

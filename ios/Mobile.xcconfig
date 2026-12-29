@@ -1,0 +1,3 @@
+// scripts/build-mobile-et.sh generates the optional target-specific settings.
+#include? ".local/iphonesimulator.xcconfig"
+#include? ".local/iphoneos.xcconfig"

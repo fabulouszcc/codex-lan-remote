@@ -276,6 +276,9 @@ final class AppPreferences {
         NotificationManager manager=host.getSystemService(NotificationManager.class);
         row(body,"settings","应用通知",notificationLabel(host),"external",this::openAppNotifications);
         if(manager!=null){
+            line(body);
+            row(body,"clock","实时任务与超级岛",LiveTaskNotifications.enabled(host)?"已开启":"已关闭","chevron",
+                ()->launch(new Intent(host,LiveTaskActivity.class)));
             section(body,"聊天提醒");
             channel(body,manager,"check","任务完成或失败",ChatNotifications.resultChannel(host));
             line(body);

@@ -1,7 +1,7 @@
 {
   "name": "codex-lan-desktop",
-  "version": "0.6.0",
-  "description": "手机连接：管理 Codex 手机远控、配对设备，以及已有网络或插件内置 EasyTier。",
+  "version": "0.7.0",
+  "description": "在 Codex 中设置手机远控，管理配对设备和已有网络或插件内置的 EasyTier。",
   "author": { "name": "Codex LAN Remote" },
   "mcpServers": "./.mcp.json",
   "skills": "./skills",
@@ -10,8 +10,12 @@
   "interface": {
     "displayName": "手机连接",
     "shortDescription": "手机远控与连接设置",
-    "longDescription": "打开设置可在 Codex 内管理连接方式、EasyTier、配对和设备授权。无需使用桌面快捷方式。",
-    "defaultPrompt": ["打开手机连接设置，在 Codex 右侧面板显示设置页面。"],
+    "longDescription": "在 Codex 右侧打开设置，选择局域网、已有或内置 EasyTier，配对手机并管理设备授权。也可以检查桌面聊天状态或恢复已保存的连接。",
+    "defaultPrompt": [
+      "打开手机连接设置",
+      "检查手机远控服务和桌面聊天状态",
+      "恢复已保存的手机连接"
+    ],
     "brandColor": "#99E6C5"
   }
 }

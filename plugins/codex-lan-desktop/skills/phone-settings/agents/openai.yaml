@@ -1,4 +1,4 @@
 interface:
-  display_name: "´ò¿ªÊÖ»úÁ¬½ÓÉèÖÃ"
-  short_description: "ÔÚ Codex ÓÒ²à´ò¿ªÊÖ»úÁ¬½ÓÉèÖÃ£¬¹ÜÀíÍøÂç¡¢Åä¶ÔÓëÉè±¸ÊÚÈ¨"
-  default_prompt: "Ê¹ÓÃ $phone-settings ÔÚµ±Ç° Codex ÁÄÌìÓÒ²à´ò¿ªÊÖ»úÁ¬½ÓÉèÖÃ¡£"
+  display_name: "æ‰‹æœºè¿æ¥è®¾ç½®"
+  short_description: "åœ¨ Codex å³ä¾§è®¾ç½®æ‰‹æœºé…å¯¹å’Œç½‘ç»œï¼Œæ£€æŸ¥æˆ–æ¢å¤è¿æ¥"
+  default_prompt: "ä½¿ç”¨ $phone-settings åœ¨ Codex å³ä¾§æ‰“å¼€æ‰‹æœºè¿æ¥è®¾ç½®ã€‚"

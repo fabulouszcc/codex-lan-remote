@@ -10,7 +10,6 @@ public final class EasyTierJNI {
     private EasyTierJNI() {}
     public native int parseConfig(String config);
     public native int runNetworkInstance(String config);
-    public native int setTunFd(String instanceName, int fd);
     public native int retainNetworkInstance(String[] instanceNames);
     public native String collectNetworkInfos();
     public native String getLastError();

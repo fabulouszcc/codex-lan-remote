@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "dev.codexlan.remote",
+    "vendor": "Codex LAN Remote",
+    "versionCode": 2,
+    "versionName": "0.7.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

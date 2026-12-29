@@ -17,12 +17,14 @@ if [ -n "${CODEX_MCP_NODE_PATH:-}" ]; then
   fi
 else
   runtime=
-  for candidate in "$(command -v node || :)" \
+  for candidate in /Applications/ChatGPT.app/Contents/Resources/node \
+    "$HOME/Applications/ChatGPT.app/Contents/Resources/node" \
+    /Applications/Codex.app/Contents/Resources/node \
+    "$HOME/Applications/Codex.app/Contents/Resources/node" \
+    "$(command -v node || :)" \
     /opt/homebrew/opt/node@24/bin/node /usr/local/opt/node@24/bin/node \
     /opt/homebrew/bin/node /usr/local/bin/node \
-    /Applications/ChatGPT.app/Contents/Resources/node \
-    /Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node \
-    "$HOME/Applications/ChatGPT.app/Contents/Resources/node"; do
+    /Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node; do
     if is_node24 "$candidate"; then runtime=$candidate; break; fi
   done
   if [ -z "$runtime" ]; then
@@ -40,7 +42,8 @@ case "${1:-mcp}" in
       --no-browser) exec "$runtime" "$root/desktop/daemon.mjs" --foreground --no-browser ;;
       *) echo "open 仅支持 --no-browser 参数。" >&2; exit 2 ;;
     esac ;;
+  resume) exec "$runtime" "$root/desktop/daemon.mjs" --foreground --no-browser --resume ;;
   mcp) exec "$runtime" "$root/desktop/mcp.mjs" ;;
   stop) exec "$runtime" "$root/scripts/stop-desktop-macos.mjs" ;;
-  *) echo "参数应为 open、mcp 或 stop。" >&2; exit 2 ;;
+  *) echo "参数应为 open、resume、mcp 或 stop。" >&2; exit 2 ;;
 esac

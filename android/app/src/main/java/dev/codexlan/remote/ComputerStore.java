@@ -32,14 +32,24 @@ final class ComputerStore {
     private boolean update(Change change) throws Exception {
         synchronized (LOCK) {
             ComputerProfiles profiles = read();
+            java.util.Map<String,String> before=profiles.etTargets();
             if (!change.apply(profiles)) return false;
             storage.save(profiles.json());
+            if(!before.equals(profiles.etTargets()))EasyTierService.refreshTargets();
             return true;
         }
     }
 
     JSONObject load() throws Exception {
         synchronized (LOCK) { return read().load(); }
+    }
+
+    JSONObject pairingBody(String fingerprint, String code) throws Exception {
+        synchronized (LOCK) { return read().pairingBody(fingerprint, code, android.os.Build.MODEL); }
+    }
+
+    java.util.Map<String,String> etTargets() throws Exception {
+        synchronized (LOCK) { return read().etTargets(); }
     }
 
     JSONArray list() throws Exception {
@@ -74,8 +84,12 @@ final class ComputerStore {
         update(profiles -> { profiles.remove(fingerprint); return true; });
     }
 
-    boolean changeAddress(String fingerprint, String expectedAddress, String newAddress, String mode) throws Exception {
-        return update(profiles -> profiles.changeAddress(fingerprint, expectedAddress, newAddress, mode));
+    boolean changeAddress(String fingerprint, String expectedAddress, String newAddress, String mode, boolean automatic) throws Exception {
+        return update(profiles -> profiles.changeAddress(fingerprint, expectedAddress, newAddress, mode, automatic));
+    }
+
+    boolean acceptProbe(JSONObject previous, String address, String mode) throws Exception {
+        return update(profiles -> profiles.acceptProbe(previous, address, mode));
     }
 
     boolean rememberLan(String fingerprint, String address) throws Exception {

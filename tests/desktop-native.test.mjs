@@ -328,6 +328,20 @@ test('Mac socket discovery ignores shared paths, symlinks, ordinary files and MC
   assert.deepEqual(requests.map(r => r.method), ['tools/list']);
 });
 
+test('Mac reports a failed desktop handshake separately from a missing chat', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t, DesktopClient, { discover: true });
+  await f.shutdown();
+  const rejected = net.createServer(socket => socket.destroy());
+  rejected.listen(f.pipePath);
+  await once(rejected, 'listening');
+  t.after(() => rejected.close());
+  await chmod(f.pipePath, 0o600);
+  await assert.rejects(f.client.connect());
+  assert.equal(f.client.initialized, false);
+  assert.match(f.client.connectionNotice, /Codex 桌面/);
+  assert.doesNotMatch(f.client.connectionNotice, /打开聊天/);
+});
+
 test('Mac retries stale sockets and discovers a replacement after disconnect', { skip: process.platform === 'win32' }, async t => {
   const f = await fixture(t, DesktopClient, { discover: true });
   const stale = net.createServer(socket => socket.destroy());
@@ -395,4 +409,23 @@ test('native attachments and skill mentions use the existing thread and supporte
     assert.ok(args.prompt.includes('## photo 1.png: /desktop/photo 1.png'));
   }
   assert.ok(sent[1].prompt.endsWith('[$design](</desktop/my skill/SKILL.md>) check'));
+});
+
+test('native final send check binds a steer to its original turn and never replays an ambiguous send', async t => {
+  const {client,view,requests}=await fixture(t, DesktopNativeClient);
+  await client.connect();
+  view.turns[0].id='B'; view.turns[0].status='inProgress';
+  view.thread.status={type:'active'};
+  const sent=()=>requests.filter(r=>r.params?.tool==='send_message_to_thread');
+  const refused=err=>err.notDelivered===true;
+  await assert.rejects(client.steerTurn('allowed','original',{expectedTurnId:'A'}),refused);
+  await assert.rejects(client.startTurn('allowed','next',{expectIdle:true}),refused);
+  assert.equal(sent().length,0);
+  await client.steerTurn('allowed','original',{expectedTurnId:'B'});
+  assert.deepEqual(sent().map(r=>r.params.arguments),[{threadId:'allowed',hostId:'local',prompt:'original'}]);
+  view.turns[0].status='completed';
+  await assert.rejects(client.steerTurn('allowed','original',{expectedTurnId:'B'}),refused);
+  const call=client.call.bind(client);
+  client.call=async (method,...args)=>{if(method==='send_message_to_thread')throw Error('lost ack');return call(method,...args);};
+  await assert.rejects(client.startTurn('allowed','test'),err=>!err.notDelivered&&err.message==='lost ack');
 });

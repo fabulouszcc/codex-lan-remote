@@ -95,7 +95,10 @@ public final class SessionService extends Service {
     // when switching A -> B -> A while a request from the first A is in flight.
     private final class Connection {
         final RemoteApi api;
-        final boolean lan;
+        final boolean lan,automatic;
+        final ExecutorService routeWorker = Executors.newSingleThreadExecutor();
+        final AtomicBoolean probing = new AtomicBoolean();
+        volatile RemoteApi routeApi;
         final HistoryCache cache;
         final ChatNotifications notifications;
         final ExecutorService worker = Executors.newFixedThreadPool(2);
@@ -106,7 +109,7 @@ public final class SessionService extends Service {
         volatile boolean closed;
         boolean rememberedLan, connectionAnnounced, restored;
         volatile long catalogFetchedAt, usageFetchedAt;
-        long lastFailover;
+        long lastFailureProbe, lastLanProbe;
         volatile long refreshVersion;
         volatile String selection;
         boolean missing;
@@ -115,8 +118,9 @@ public final class SessionService extends Service {
         String foregroundSyncedSelection = "";
 
         Connection(JSONObject saved, String thread) throws Exception {
-            api = new RemoteApi(saved.getString("address"), saved.getString("fingerprint"), saved.getString("token"));
-            lan = "lan".equals(saved.optString("networkMode", "lan"));
+            lan = !ConnectionRoutes.ET.equals(saved.optString("networkMode"));
+            api = new RemoteApi(saved.getString("address"), saved.getString("fingerprint"), saved.getString("token"), !lan);
+            automatic = saved.optBoolean("autoRoute");
             String name = saved.optString("name", "Codex 电脑");
             cache = new HistoryCache(SessionService.this, api.fingerprint);
             state = new JSONObject().put("computer",api.fingerprint).put("online",false);
@@ -125,7 +129,8 @@ public final class SessionService extends Service {
         }
 
         boolean matches(JSONObject saved) {
-            return SessionTarget.matches(saved, api.fingerprint, api.address, api.token, lan);
+            return SessionTarget.matches(saved, api.fingerprint, api.address, api.token, lan)
+                    && automatic == saved.optBoolean("autoRoute");
         }
 
         void start() {
@@ -185,6 +190,9 @@ public final class SessionService extends Service {
             RemoteApi catalog = catalogApi, usageRead = usageApi;
             if (catalog != null) catalog.cancel();
             if (usageRead != null) usageRead.cancel();
+            RemoteApi probe=routeApi;
+            if(probe!=null)probe.cancel();
+            routeWorker.shutdownNow();
             worker.shutdownNow();
             catalogWorker.shutdownNow();
             usageWorker.shutdownNow();
@@ -244,38 +252,67 @@ public final class SessionService extends Service {
             catch (Exception ignored) {}
         }
 
-        private boolean tryRememberedAddress(long epoch, String requested) {
-            if (!lan || obsolete(epoch, requested) || System.currentTimeMillis() - lastFailover < 10000) return false;
-            lastFailover = System.currentTimeMillis();
-            try {
-                JSONObject saved = store.load();
-                if (!matches(saved)) return false;
-                for (String address : ConnectionHistory.addresses(saved)) {
-                    if (obsolete(epoch, requested)) break;
-                    if (address.equals(api.address)) continue;
-                    RemoteApi candidate = new RemoteApi(address, api.fingerprint, api.token);
-                    pollApi = candidate;
-                    try {
-                        candidate.call("GET", "/v1/threads", null, null, 1500, 3500);
-                        if (obsolete(epoch, requested)) return false;
-                        getMainExecutor().execute(() -> {
-                            if (obsolete(epoch, requested)) return;
-                            try {
-                                if (!matches(store.load()) || !store.changeAddress(api.fingerprint, api.address, candidate.address, "lan")) return;
-                                JSONObject next = store.load();
-                                if (!SessionTarget.matches(next, api.fingerprint, candidate.address, api.token, true)) return;
-                                startConnection(next, requested);
-                            } catch (Exception ignored) {
-                                if (active == null) stopSelf();
-                            }
-                        });
-                        return true;
-                    } catch (Exception ignored) {
-                        // Only authenticated, remembered LAN addresses can win.
-                    } finally { candidate.cancel(); }
+        // Check a better route off the long-poll and notification executors.
+        // Manual mode never crosses networks. Smart mode can also return to
+        // the LAN once Wi-Fi is back, even when ET is still healthy.
+        private void checkRoutes(long epoch,String requested,boolean online) {
+            if (obsolete(epoch,requested) || (!automatic && !lan) || (online && (!automatic || lan)))return;
+            long now=android.os.SystemClock.elapsedRealtime();
+            if(online){
+                if(lastLanProbe!=0 && now-lastLanProbe<30000)return;
+                android.net.ConnectivityManager cm=getSystemService(android.net.ConnectivityManager.class);
+                android.net.NetworkCapabilities caps=cm.getNetworkCapabilities(cm.getActiveNetwork());
+                if(caps==null || (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)))return;
+            }else if(lastFailureProbe!=0 && now-lastFailureProbe<10000)return;
+            if(!probing.compareAndSet(false,true))return;
+            if(online)lastLanProbe=now;else lastFailureProbe=now;
+            try{
+                routeWorker.execute(()->{
+                    try{probeRoutes(epoch,requested,online);}
+                    catch(Exception ignored){ /* Keep polling the current endpoint. */ }
+                    finally{routeApi=null;probing.set(false);}
+                });
+            }catch(java.util.concurrent.RejectedExecutionException closed){probing.set(false);}
+        }
+
+        private void probeRoutes(long epoch,String requested,boolean online)throws Exception{
+            JSONObject saved=store.load();
+            if(!matches(saved)||obsolete(epoch,requested))return;
+            JSONObject advertised=state.optJSONObject("connectionAddresses");
+            for(ConnectionRoutes.Route route:ConnectionRoutes.alternatives(saved,advertised,online)){
+                if(obsolete(epoch,requested)||online!=state.optBoolean("online"))return;
+                if(!route.lan() && EasyTierService.canRestore(SessionService.this,api.fingerprint)
+                        && EasyTierService.hasProfile(SessionService.this,api.fingerprint)){
+                    try{
+                        EasyTierService.restore(SessionService.this,api.fingerprint);
+                        // Wait on the dedicated probe worker, not the poll loop. Never
+                        // commit a delayed result after the LAN recovered or user switched.
+                        long until=android.os.SystemClock.elapsedRealtime()+10000;
+                        while(!EasyTierService.ready() && android.os.SystemClock.elapsedRealtime()<until){
+                            if(obsolete(epoch,requested)||online!=state.optBoolean("online"))return;
+                            Thread.sleep(200);
+                        }
+                    }catch(RuntimeException ignored){ /* The system may defer a background service. */ }
                 }
-            } catch (Exception ignored) {}
-            return false;
+                if(obsolete(epoch,requested)||online!=state.optBoolean("online"))return;
+                RemoteApi candidate=new RemoteApi(route.address,api.fingerprint,api.token,!route.lan());
+                routeApi=candidate;
+                try{
+                    candidate.call("GET","/v1/state",null,null,1400,3000);
+                }catch(Exception unavailable){continue;}
+                finally{candidate.cancel();}
+                getMainExecutor().execute(()->{
+                    if(obsolete(epoch,requested)||online!=state.optBoolean("online"))return;
+                    try{
+                        if(!store.acceptProbe(saved,route.address,route.mode))return;
+                        JSONObject next=store.load();
+                        if(SessionTarget.matches(next,api.fingerprint,route.address,api.token,route.lan()))
+                            startConnection(next,requested);
+                    }catch(Exception ignored){if(active==null)stopSelf();}
+                });
+                return;
+            }
         }
 
         private synchronized boolean selectedSynchronized(long epoch) {
@@ -433,6 +470,9 @@ public final class SessionService extends Service {
                         continue;
                     }
                     version = String.valueOf(incoming.getLong("version"));
+                    // Only a successful, authenticated state read can establish that
+                    // this paired computer can reuse the active application network.
+                    if (!lan) EasyTierService.rememberVerified(polling);
                     boolean alertsChanged;
                     synchronized (this) {
                         if (obsolete(epoch, desired)) continue;
@@ -455,6 +495,7 @@ public final class SessionService extends Service {
                         publish();
                     }
                     rememberConnectedLan();
+                    checkRoutes(epoch,desired,true);
                     if (alertsChanged || System.currentTimeMillis() - savedAt > 2000) {
                         try { save(); savedAt = System.currentTimeMillis(); }
                         catch (Exception cacheError) {
@@ -478,7 +519,7 @@ public final class SessionService extends Service {
                         message = "连接中断，正在重连";
                         publish();
                     }
-                    tryRememberedAddress(epoch, desired);
+                    checkRoutes(epoch,desired,false);
                     try { Thread.sleep(2000); } catch (InterruptedException ignored) { return; }
                 } finally {
                     pollApi = null;
@@ -500,7 +541,7 @@ final class SessionTarget {
         return saved != null && computer.equals(saved.optString("fingerprint"))
             && address.equals(saved.optString("address").replaceAll("/+$", ""))
             && token.equals(saved.optString("token"))
-            && lan == "lan".equals(saved.optString("networkMode", "lan"));
+            && lan == !ConnectionRoutes.ET.equals(saved.optString("networkMode"));
     }
 
     static JSONObject findThread(JSONObject snapshot, String id) {

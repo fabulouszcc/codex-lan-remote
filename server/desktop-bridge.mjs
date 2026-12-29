@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { DesktopClient } from './desktop-client.mjs';
 import { DesktopActivities, applyActivitySections } from './desktop-activities.mjs';
+import { DesktopPredictions, predictionGuard } from './desktop-predictions.mjs';
 import { ThreadState, getTurns, summarizeThread, activeTurn } from './thread-state.mjs';
 import { turnInput, TURN_DETAIL_LIMIT } from './turn-timeline.mjs';
 import { mergeQueuedMessages } from './history-reader.mjs';
@@ -11,6 +12,11 @@ import { checkAnswerEcho, clearAnswerEcho, dismissMacForm, submitMacForm, trackA
 import { commandList, installedSkills, messageInput } from './mobile-skills.mjs';
 
 const noControls = Object.freeze({ start: false, steer: false, interrupt: false, queue: false, model: false, approvals: false, answer: false, compact: false, attachments: false, skills: false, queueAttachments: false, queueSkills: false });
+
+// A failed read may be shared with another operation. Mark this request only.
+function beforeDelivery(error) {
+  return Object.assign(new Error(error.message, { cause:error }), { notDelivered:true, status:error.status });
+}
 
 // Native read_thread omits question/delivery metadata, attachment paths and
 // message timestamps that thread/turns/list supplies. Keep those fields only
@@ -153,6 +159,8 @@ export class DesktopBridge extends EventEmitter {
     this.catalogRevision = 0;
     this.clientFactory = clientFactory;
     this.activities = process.platform === 'darwin' ? new DesktopActivities() : null;
+    this.predictions = new DesktopPredictions(options.predictions);
+    this.on('changed', () => this.predictions.invalidate());
     this.dismissForm = options.dismissForm ?? (process.platform === 'darwin' ? dismissMacForm : null);
     this.submitForm = options.submitForm ?? (process.platform === 'darwin' ? submitMacForm : null);
     this.generation = 0;
@@ -175,6 +183,7 @@ export class DesktopBridge extends EventEmitter {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     const generation = ++this.generation;
+    this.predictions.clear();
     this.client?.close();
     for (const entry of this.entries.values()) {
       entry.ready = false;
@@ -499,10 +508,17 @@ export class DesktopBridge extends EventEmitter {
     if (!this.client?.initialized) return this.loadPersisted(entry);
     entry.loadingGeneration = generation;
     entry.repairPending = false;
+    const nativeRepair = entry.resubscribe && this.client.connectionMode === 'native';
     const live = async () => {
       try {
         const client = this.client;
         if (client.connectionMode === 'native') {
+          // A rejected snapshot still has a cached signature in the native
+          // subscription. Recreate only this subscription to get a fresh copy.
+          if (nativeRepair) {
+            client.unfollowThread?.(entry.id);
+            entry.resubscribe = false;
+          }
           // The first poll validates the returned host and thread.
           await client.followThread(entry.id);
           await this.refreshQueue(entry,generation);
@@ -524,7 +540,12 @@ export class DesktopBridge extends EventEmitter {
     try { await Promise.allSettled([this.loadPersisted(entry), live()]); }
     finally {
       if(entry.loadingGeneration===generation)entry.loadingGeneration=null;
-      if(entry.repairPending&&!this.closed&&generation===this.generation){entry.repairTimer=setTimeout(()=>void this.hydrate(entry,generation),250);entry.repairTimer.unref();}
+      // If the replacement native snapshot also fails, let the regular refresh
+      // retry instead of resubscribing to the same invalid data every 250 ms.
+      if (entry.repairPending && !nativeRepair && !this.closed && generation === this.generation) {
+        entry.repairTimer = setTimeout(() => void this.hydrate(entry, generation), 250);
+        entry.repairTimer.unref();
+      }
     }
   }
   repairEntry(entry,generation){
@@ -555,7 +576,51 @@ export class DesktopBridge extends EventEmitter {
       queueSkills: false, compact: legacy && has('compact') && typeof this.client.compactThread === 'function',
     };
   }
+  selectPrediction(id) {
+    // /v1/select is also Android's explicit resync. A previously unsuccessful
+    // read should run again when the user brings this same chat to the front.
+    this.predictions.select(id,true);
+  }
+  predictionTarget(id) {
+    const entry = this.entries.get(id), state = entry?.store.state;
+    if (this.closed || !entry?.native || !state || state.id !== id ||
+        this.client?.connectionMode !== 'native' || !this.controlsFor(entry).start ||
+        entry.queueOperation || entry.nativeQueue?.length ||
+        (this.historyReader?.queuedMessages && !Array.isArray(entry.nativeQueue)) ||
+        state.threadRuntimeStatus?.type !== 'idle' || state.latestCollaborationMode?.mode === 'plan') return;
+    const turn = getTurns(state).at(-1);
+    if (turn?.status !== 'completed' || typeof turn.turnId !== 'string' || !turn.turnId ||
+        turn.turnId === entry.submittedTurnId || turn.automationKind || /^automation_/u.test(turn.params?.turnTrigger)) return;
+    // Some native snapshots retain resolved or earlier-turn requests.
+    // An unresolved request with no known turn must still block a hint.
+    if (state.requests?.some(request => !request?.completed &&
+        (!request?.turnId || request.turnId === turn.turnId) &&
+        (!request?.params?.turnId || request.params.turnId === turn.turnId))) return;
+    const title = state.desktopTitle;
+    if (typeof title !== 'string' || !title.trim() || title.length > 512 || /[\x00-\x1f\x7f]/u.test(title)) return;
+    const same = name => typeof name === 'string' && name.trim() === title.trim();
+    if (this.catalogRows.some(row => row.id !== id && same(row.name))) return;
+    for (const other of this.entries.values()) {
+      if (other !== entry && (same(other.name) || same(other.store.state?.desktopTitle))) return;
+    }
+    return turn;
+  }
+  predictionFor(id) {
+    // Undefined denotes a management or permission check. Null is a phone
+    // without an explicit chat selection. Neither grants a desktop read.
+    if (id === undefined) return;
+    this.predictions.select(id);
+    if (!id) return;
+    const turn = this.predictionTarget(id);
+    if (!turn) { this.predictions.invalidate(); return; }
+    const entry = this.entries.get(id), title = entry.store.state.desktopTitle;
+    return this.predictions.observe({id,turn,title,
+      current: predictionGuard(turn, () => this.entries.get(id) === entry &&
+        entry.store.state?.desktopTitle === title && this.predictionTarget(id)),
+      changed: () => this.emit('changed')});
+  }
   snapshot(phoneSelection) {
+    const prediction = this.predictionFor(phoneSelection);
     return [...this.entries.values()].filter(entry => this.listed(entry)).map((entry,index) => {
       const state = entry.store.state;
       const liveTurn = entry.ready ? activeTurn(state) : null;
@@ -592,11 +657,20 @@ export class DesktopBridge extends EventEmitter {
       const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
       for (const turn of [...(entry.recent?.values() || []), ...summary.turns]) {
         const previous = turns.get(turn.id);
+        const projected = restoreQuestions(entry,turn);
+        // A disconnected stream can end halfway through a reply. It may also
+        // enter recent while the first snapshot after reconnect rolls forward.
+        // Keep the saved terminal state in its original history position.
+        if ((connectionMode === 'offline' || entry.recent?.get(turn.id) === turn)
+            && turn.status === 'inProgress' && ['completed','failed','interrupted'].includes(previous?.status)) {
+          turns.set(turn.id, mergeTurn(projected, previous, entry.native));
+          continue;
+        }
         // Replacing a Map value preserves its old insertion position. Reinsert
         // live turns in canonical order so late history hydration cannot leave
         // an ancient turn at the tail and trim a recent one from the window.
-        if (!entry.native || entry.ready) turns.delete(turn.id);
-        turns.set(turn.id, mergeTurn(previous, restoreQuestions(entry,turn), entry.native));
+        if (connectionMode !== 'offline') turns.delete(turn.id);
+        turns.set(turn.id, mergeTurn(previous, projected, entry.native));
       }
       if (this.activities && (phoneSelection === entry.id || (phoneSelection === null && index === 0))) {
         if (liveTurn) this.activities.observe(entry,turns.get(liveTurn.turnId),()=>{
@@ -607,6 +681,7 @@ export class DesktopBridge extends EventEmitter {
         }
       }
       return { id: entry.id, name: entry.name || '桌面聊天', ready: entry.ready,
+        ...(prediction && phoneSelection === entry.id ? {promptSuggestion:prediction} : {}),
         capabilities, connectionMode, connectionNotice, queueReadable, queueSupported: capabilities.queue,
         ...(connectionMode === 'native' && capabilities.model ? {modelSelectionMode: 'nextTurn'} : {}),
         queuedMessages: !queueReadable ? [] : entry.nativeQueue.slice(0,100).map(message => ({
@@ -652,24 +727,30 @@ export class DesktopBridge extends EventEmitter {
   }
   async command(threadId, command, serialized = false) {
     if(!serialized&&['queue','queue-remove'].includes(command.op)){
-      const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
+      const entry=this.entries.get(threadId);if(!entry)throw beforeDelivery(Error('聊天尚未就绪，请等待重新连接'));
       const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,true));entry.queueOperation=operation;
       try{return await operation;}finally{if(entry.queueOperation===operation)delete entry.queueOperation;}
     }
+    // Only a validation or read failure before the first possible mutation
+    // is safe to retry. Once dispatched, the transport owns that distinction.
+    let dispatched = false;
+    const dispatch = write => { dispatched = true; return write(); };
+    try { return await this.#executeCommand(threadId, command, dispatch); }
+    catch (error) { throw dispatched ? error : beforeDelivery(error); }
+  }
+  async #executeCommand(threadId, command, dispatch) {
     const entry = this.entries.get(threadId);
-    if (!entry || !entry.ready || !this.client.initialized) throw new Error('聊天尚未就绪，请等待重新连接');
+    if (this.closed || !entry?.ready || !this.client?.initialized) throw new Error('聊天尚未就绪，请等待重新连接');
     if (!entry.writable) throw new Error('此聊天仅允许读取，请在电脑授权后操作');
     const capability = command.op === 'approve' ? 'approvals' : command.op === 'queue-remove' ? 'queue' : command.op;
     if (!Object.hasOwn(noControls, capability) || !this.controlsFor(entry)[capability]) {
       throw Error('当前桌面不支持此操作，请在电脑处理');
     }
-    if (command.op === 'answer' && this.client.connectionMode === 'native') {
-      // send_message_to_thread could start a new turn. Recheck the live
-      // request immediately before submitting a structured async reply.
-      const client = this.client;
-      await client.loadHistory(threadId);
-      if (client !== this.client || this.entries.get(threadId) !== entry || !this.controlsFor(entry).answer)
-        throw Error('问题已处理或任务已变化，请刷新');
+    if (command.op === 'steer') {
+      if (typeof command.turnId !== 'string' || !command.turnId.trim())
+        throw Error('插话缺少目标任务，消息未发送，请更新手机端');
+      if (activeTurn(entry.store.state)?.turnId !== command.turnId)
+        throw Error('任务已变化，消息未发送，请核对当前任务');
     }
     const extra = {};
     if (command.skillId !== undefined) {
@@ -683,9 +764,18 @@ export class DesktopBridge extends EventEmitter {
       extra.attachments = command.attachments;
       extra.cwd = entry.store.state?.cwd;
     }
+    const native = this.client.connectionMode === 'native';
+    // The native send path does its own final turn read. On legacy IPC,
+    // let any pending owner updates arrive before comparing the live turn.
+    if (command.op === 'answer' || (!native && command.op === 'steer')) {
+      const client = this.client, owner = entry.owner;
+      await client.loadHistory(threadId, owner);
+      if (this.closed || client !== this.client || this.entries.get(threadId) !== entry ||
+          entry.owner !== owner || !this.controlsFor(entry)[capability])
+        throw Error('问题已处理或任务已变化，请刷新');
+    }
     const state = entry.store.state;
     const active = activeTurn(state);
-    const native = this.client.connectionMode === 'native';
     const override = 'model' in command || 'effort' in command;
     if ('thinking' in command || (command.op !== 'model' && 'serviceTier' in command)
       || (override && command.op !== 'model' && !(native && command.op === 'start'))) {
@@ -693,14 +783,14 @@ export class DesktopBridge extends EventEmitter {
     }
     if (command.op === 'compact') {
       if (active || state?.threadRuntimeStatus?.type === 'active') throw Error('请在当前任务结束后压缩上下文');
-      await this.client.compactThread(threadId,entry.owner);
+      await dispatch(() => this.client.compactThread(threadId,entry.owner));
     } else if (command.op === 'model') {
       if (native) throw Error('当前桌面仅支持在发送下一条新任务时选择模型');
       const {models}=await this.modelOptions(threadId);
       const model=models.find(row=>row.model===command.model);
       if(!model || !model.efforts.includes(command.effort))throw Error('模型或思考强度不在电脑可用列表中，请刷新后选择');
       if(command.serviceTier!==undefined && command.serviceTier!=='default' && !(model.serviceTiers||[]).some(tier=>tier.id===command.serviceTier&&tier.id==='priority'))throw Error('此模型未提供所选速度');
-      const result=await this.client.updateModelSettings(threadId,command.model,command.effort,{ownerId:entry.owner,serviceTier:command.serviceTier});
+      const result=await dispatch(() => this.client.updateModelSettings(threadId,command.model,command.effort,{ownerId:entry.owner,serviceTier:command.serviceTier}));
       if(!result?.applied)throw Error('电脑未应用模型设置，请刷新重试');
       entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
       if(entry.modelSettings?.model!==command.model || entry.modelSettings?.reasoningEffort!==command.effort)throw Error('模型设置回执尚未确认，请刷新后核对');
@@ -722,7 +812,7 @@ export class DesktopBridge extends EventEmitter {
         context:messageInput(command.text,{...extra,cwd:state.cwd,id}).context,
         submission:{hostId:'local',status:'queued',queueModeOverride:'queue'}};
       const beforeWrite = entry.queueEpoch;
-      await client.setQueuedFollowUps(threadId,[...local,message],{ownerId:entry.owner});
+      await dispatch(() => client.setQueuedFollowUps(threadId,[...local,message],{ownerId:entry.owner}));
       if (client === this.client && beforeWrite === entry.queueEpoch) this.updateLocalQueue(entry,[...local,message]);
       this.emit('changed');
       return {accepted:true,queued:true,messageId:id};
@@ -730,15 +820,15 @@ export class DesktopBridge extends EventEmitter {
       if (!(entry.nativeQueue || []).some(row => !row.serverQueue && row.id === command.messageId))
         throw Error('排队消息已变化或仅可在电脑管理，请刷新');
       const epoch = entry.queueEpoch, client = this.client;
-      await client.removeQueuedMessage(threadId,command.messageId,entry.owner);
+      await dispatch(() => client.removeQueuedMessage(threadId,command.messageId,entry.owner));
       if (client === this.client && epoch === entry.queueEpoch) {
         entry.nativeQueue = entry.nativeQueue.filter(row => row.id !== command.messageId);
         entry.queueEpoch = (epoch || 0) + 1;
       }
       this.emit('changed');
     } else if (command.op === 'start') {
-      if (active) throw new Error('聊天正在执行，请等待完成或使用追加指令');
-      const options = { ownerId: entry.owner, ...extra };
+      if (active || state?.threadRuntimeStatus?.type === 'active') throw new Error('聊天正在执行，请等待完成或使用追加指令');
+      const options = { ownerId: entry.owner, expectIdle:true, ...extra };
       if (override) {
         if (typeof command.model !== 'string' || !command.model.trim() || typeof command.effort !== 'string'
           || !command.effort.trim()) throw Error('请同时选择模型和思考强度');
@@ -753,13 +843,21 @@ export class DesktopBridge extends EventEmitter {
         options.model = command.model;
         options.effort = command.effort;
       }
-      await this.client.startTurn(threadId, command.text, options);
+      const previous = getTurns(state).at(-1)?.turnId;
+      await dispatch(() => this.client.startTurn(threadId, command.text, options));
+      // An accepted send can precede the next desktop poll by several seconds.
+      if (previous && previous === getTurns(entry.store.state).at(-1)?.turnId) {
+        entry.submittedTurnId = previous;
+        this.emit('changed');
+      }
     } else if (command.op === 'steer') {
-      if (!active) throw new Error('没有正在执行的任务');
-      await this.client.steerTurn(threadId, command.text, { ownerId: entry.owner, cwd: state.cwd, ...extra });
+      if (!active || active.turnId !== command.turnId) throw Error('任务已变化，消息未发送，请核对当前任务');
+      await dispatch(() => this.client.steerTurn(threadId, command.text, {
+        ownerId: entry.owner, cwd: state.cwd, expectedTurnId:command.turnId, ...extra
+      }));
     } else if (command.op === 'interrupt') {
       if (!active || command.turnId !== active.turnId) throw new Error('任务已变化，请刷新后重试');
-      await this.client.interruptTurn(threadId, active.turnId, entry.owner);
+      await dispatch(() => this.client.interruptTurn(threadId, active.turnId, entry.owner));
     } else if (command.op === 'answer') {
       const request = pendingQuestions(state,questionTurn(entry)).find(q => q.id === command.requestId && q.turnId === command.turnId);
       if (!request) throw Error('问题已处理或任务已变化，请刷新');
@@ -777,12 +875,14 @@ export class DesktopBridge extends EventEmitter {
       entry.consumed.add(key);
       if (entry.consumed.size > 1000) entry.consumed.delete(entry.consumed.values().next().value);
       try {
-        if (request.kind === 'native') await this.client.replyUserInput(threadId, request.id, answers, entry.owner);
+        if (request.kind === 'native') await dispatch(() => this.client.replyUserInput(threadId, request.id, answers, entry.owner));
         else if (native) {
-          const delivery = await this.submitAsyncAnswer(entry, request, answers, text);
+          const delivery = await dispatch(() => this.submitAsyncAnswer(entry, request, answers, text));
           return {accepted:true,delivery};
         }
-        else await this.client.steerTurn(threadId, text, {ownerId:entry.owner, cwd:state.cwd});
+        else await dispatch(() => this.client.steerTurn(threadId, text, {
+          ownerId:entry.owner, cwd:state.cwd, expectedTurnId:request.turnId
+        }));
       } catch (error) {
         // An explicit refusal lets the user correct and retry. Keep the
         // deduplication key after uncertain outcomes, including timeouts.
@@ -803,7 +903,7 @@ export class DesktopBridge extends EventEmitter {
       // A timeout is uncertain: never automatically replay an approval with a new ID.
       entry.consumed.add(key);
       if (entry.consumed.size > 1000) entry.consumed.delete(entry.consumed.values().next().value);
-      await this.client[method](threadId, command.requestId, command.decision, entry.owner);
+      await dispatch(() => this.client[method](threadId, command.requestId, command.decision, entry.owner));
     } else throw new Error('不支持的操作');
     return { accepted: true };
   }
@@ -824,7 +924,10 @@ export class DesktopBridge extends EventEmitter {
       }
       if (result !== 'unavailable') throw Error('电脑端提交结果未确认，请先核对原聊天，勿重复提交');
       // A different client may have answered while the form was being located.
-      await client.loadHistory(thread);
+      // "unavailable" guarantees the helper made no edit. A failed second
+      // read here cannot have delivered a reply and must unlock the card.
+      try { await client.loadHistory(thread); }
+      catch (error) { throw beforeDelivery(error); }
       const current = pendingQuestions(entry.store.state,questionTurn(entry)).find(q=>
         q.id===item && q.turnId===request.turnId && q.kind==='async');
       if (this.closed || this.client!==client || this.entries.get(thread)!==entry
@@ -836,7 +939,7 @@ export class DesktopBridge extends EventEmitter {
     const escaped = text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     if (escaped.length + thread.length + 128 > 20000)
       throw Object.assign(Error('回答转义后过长，请缩短后再提交'),{notDelivered:true});
-    await client.steerTurn(thread, text, {ownerId:entry.owner,cwd:entry.store.state.cwd});
+    await client.steerTurn(thread, text, {ownerId:entry.owner,cwd:entry.store.state.cwd,expectedTurnId:request.turnId});
     if (this.dismissForm && safe && !this.closed && client===this.client && this.entries.get(thread)===entry) {
       trackAnswerEcho(entry,{turnId:request.turnId,item,title,text,until:Date.now()+90000,questions:fields});
       checkAnswerEcho(entry,getTurns(entry.store.state).at(-1),this.dismissForm);
@@ -873,5 +976,5 @@ export class DesktopBridge extends EventEmitter {
     entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
     return {models:this.modelCatalog,current:{model:entry.modelSettings?.model||'',effort:entry.modelSettings?.reasoningEffort||'',serviceTier:entry.store.state?.latestThreadSettings?.serviceTier??'default'}};
   }
-  close() { this.closed = true; this.activities?.close(); ++this.generation; clearTimeout(this.reconnectTimer); clearInterval(this.refreshTimer);clearInterval(this.queueTimer);for(const entry of this.entries.values()){clearAnswerEcho(entry);clearTimeout(entry.repairTimer);clearTimeout(entry.questionTimer);clearTimeout(entry.autoTitle?.timer);}this.client?.close(); this.historyReader?.close();if(this.backgroundHistoryReader!==this.historyReader)this.backgroundHistoryReader?.close(); }
+  close() { this.closed = true; this.predictions.clear(); this.activities?.close(); ++this.generation; clearTimeout(this.reconnectTimer); clearInterval(this.refreshTimer);clearInterval(this.queueTimer);for(const entry of this.entries.values()){clearAnswerEcho(entry);clearTimeout(entry.repairTimer);clearTimeout(entry.questionTimer);clearTimeout(entry.autoTitle?.timer);}this.client?.close(); this.historyReader?.close();if(this.backgroundHistoryReader!==this.historyReader)this.backgroundHistoryReader?.close(); }
 }

@@ -15,7 +15,7 @@ import java.util.function.Consumer;
 
 /** Keep rows stable while the session service publishes snapshots. */
 final class SettingsHome extends LinearLayout {
-    enum Action { COMPUTERS, SCAN, SYNC, ADDRESS, NETWORK, APPEARANCE, NOTIFICATIONS, VOICE, UPDATES }
+    enum Action { COMPUTERS, SCAN, SYNC, ADDRESS, NETWORK, DIAGNOSE, APPEARANCE, NOTIFICATIONS, VOICE, UPDATES }
     private final UiPalette palette;
     private final Consumer<Action> selected;
     private final TextView computer, connection, mode, network, appearance, notifications, voice;
@@ -72,6 +72,7 @@ final class SettingsHome extends LinearLayout {
         LinearLayout connectivity=group("网络连接");
         mode=row(connectivity,"wifi","连接方式",Action.ADDRESS);
         network=row(connectivity,"network","EasyTier 组网",Action.NETWORK);
+        row(connectivity,"refresh","一键诊断",Action.DIAGNOSE).setText("网络与桌面");
         LinearLayout general=group("偏好设置");
         appearance=row(general,"palette","外观",Action.APPEARANCE);
         notifications=row(general,"bell","通知与后台运行",Action.NOTIFICATIONS);

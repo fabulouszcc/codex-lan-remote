@@ -9,9 +9,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <queries>
+        <provider android:authorities="miui.statusbar.notification.public" />
+    </queries>
     <application android:label="Codex LAN" android:theme="@style/AppTheme" android:icon="@drawable/app_icon"
         android:allowBackup="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
         <provider android:name=".PreviewProvider" android:authorities="${applicationId}.previews" android:exported="false" android:grantUriPermissions="true" />
+        <activity android:name=".LiveTaskActivity" android:exported="false" />
         <activity android:name=".PairingScanActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -19,11 +24,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <service android:name=".EasyTierVpnService" android:permission="android.permission.BIND_VPN_SERVICE"
-            android:exported="false" android:foregroundServiceType="specialUse">
-            <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
-            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated EasyTier VPN connection for remote access to the user's Codex computer" />
+        <service android:name=".EasyTierService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated private EasyTier connection to paired Codex computers within this app" />
         </service>
         <service android:name=".SessionService" android:exported="false" android:foregroundServiceType="remoteMessaging" />
     </application>

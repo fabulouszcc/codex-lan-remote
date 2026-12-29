@@ -36,13 +36,77 @@ function reply(response, status, value) {
   response.end(bytes);
 }
 
+// Each paired device has its own bounded receipt history. Keep in-flight
+// operations separate: a busy device cannot evict a request still executing.
+// An ambiguous desktop timeout is never treated as permission to resend.
+const validOperationId = id => typeof id === 'string' && /^[a-zA-Z0-9-]{16,80}$/.test(id);
+class Receipts {
+  constructor(now) {
+    this.now = now;
+    this.pending = new Map();
+    this.finished = new Map();
+    this.uncertain = new Map();
+  }
+  prune(rows, ttl, limit) {
+    const cutoff = this.now() - ttl;
+    for (const [key,row] of rows) {
+      if (rows.size <= limit && row.at > cutoff) break;
+      rows.delete(key);
+    }
+  }
+  trim() {
+    this.prune(this.finished, 24*60*60*1000, 2048);
+    this.prune(this.uncertain, 7*24*60*60*1000, 4096);
+  }
+  get(id) {
+    this.trim();
+    return this.pending.get(id) || this.finished.get(id) || this.uncertain.get(id);
+  }
+  run(id, payloadHash, op, threadId, execute) {
+    const prior = this.get(id);
+    if (prior) {
+      if (prior.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
+      if (prior.status === 'pending') return prior.promise;
+      if (prior.status === 'accepted') return Promise.resolve(prior.value);
+      throw Object.assign(fail(prior.errorStatus, prior.message), {notDelivered:prior.status === 'failed'});
+    }
+    if (this.pending.size >= 64) throw Object.assign(fail(429, '操作正在执行，请稍后再试'), {notDelivered:true});
+    const meta = { payloadHash, op, threadId };
+    const finish = fields => {
+      this.pending.delete(id);
+      const rows = fields.status === 'unknown' ? this.uncertain : this.finished;
+      rows.set(id, { ...meta, ...fields, at:this.now() });
+      this.trim();
+    };
+    const promise = Promise.resolve().then(execute).then(value => {
+      finish({ status:'accepted', value });
+      return value;
+    }, error => {
+      finish({ status:error.notDelivered === true ? 'failed' : 'unknown',
+        errorStatus:error.status || 409, message:error.message });
+      throw error;
+    });
+    this.pending.set(id, { ...meta, status:'pending', promise });
+    return promise;
+  }
+}
+
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
 export function createGateway({ tls, bridge, uploads = new MobileAttachments(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, now = Date.now }) {
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
   const selections=new Map();
   let pairingUntil = now() + pairingTtlMs;
-  const attempts = new Map(); const idempotency = new Map(); const locks = new Map();
+  const attempts = new Map(), receipts = new Map(), locks = new Map();
+  function forDevice(session) {
+    if (!sessions.has(session)) throw fail(401,'设备授权已撤销');
+    if (!receipts.has(session)) receipts.set(session, new Receipts(now));
+    return receipts.get(session);
+  }
+  function stateInfo() {
+    return {version, desktopVersion, deviceId, connectionAddresses,
+      desktopConnected:bridge.client?.initialized === true};
+  }
   let persistence = Promise.resolve();
   const mutateSessions = change => {
     const operation = persistence.catch(() => {}).then(async () => {
@@ -66,7 +130,8 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
     publishTimer.unref();
   };
   bridge.on('changed', changed);
-  const server = https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, async (request, response) => {
+  const handle = async (request, response) => {
+    let validatingCommand = false;
     try {
       // Native client only. Prevent browser-origin requests and CSRF pairing.
       if (request.headers.origin || request.headers['sec-fetch-site']) throw fail(403, '仅允许已配对客户端');
@@ -86,19 +151,38 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
         if (++rate.count > 5) throw fail(429, '配对尝试过多，请一分钟后重试');
         const input = await body(request);
         if (typeof input.code !== 'string' || !timingSafeEqual(Buffer.from(hash(input.code)), Buffer.from(hash(pairingCode)))) throw fail(403, '配对码不正确');
-        const token = randomBytes(32).toString('hex');
-        const device = { tokenHash: hash(token), name: String(input.name || 'Android').slice(0, 60), createdAt: now() };
-        // Persist hashes only. Never log tokens or put them in URLs.
+        // Re-pairing a pinned computer with a valid existing credential should
+        // survive a lost response. Never identify a device by its model name.
+        if (input.replaceToken !== undefined && (typeof input.replaceToken !== 'string' || !/^[a-f0-9]{64}$/.test(input.replaceToken)))
+          throw fail(400,'原配对凭据格式无效');
+        const previous = input.replaceToken ? hash(input.replaceToken) : null;
+        let token;
         try { await mutateSessions(() => {
+          const old = previous && sessions.get(previous);
+          if (old) {
+            token = input.replaceToken;
+            sessions.set(previous,{...old, pairedAt:now(), lastSeen:now()});
+            return;
+          }
           if (sessions.size >= 16) throw fail(409, '设备数量已达上限，请在电脑清理授权');
-          sessions.set(device.tokenHash, device);
-        }); } catch (error) { throw error.status ? error : fail(500, '保存配对失败'); }
+          token = randomBytes(32).toString('hex');
+          const device = { tokenHash:hash(token), name:String(input.name || 'Android').slice(0,60), createdAt:now() };
+          sessions.set(device.tokenHash,device);
+        }); } catch (error) { if (error.status === 409) throw error; throw fail(500, '保存配对失败'); }
         reply(response, 200, { token, deviceId, deviceName, protocol: 1 }); return;
       }
       const token = request.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
       const sessionHash = token && hash(token);
       if (!sessionHash || !sessions.has(sessionHash)) throw fail(401, '请先配对');
       sessions.get(sessionHash).lastSeen = now();
+      if (request.method === 'GET' && url.pathname === '/v1/receipt') {
+        const id = url.searchParams.get('id');
+        if (!validOperationId(id)) throw fail(400,'缺少有效操作编号');
+        const row = receipts.get(sessionHash)?.get(id);
+        // No prompt, answer, attachment, error text or other device's result.
+        reply(response,200,row ? {status:row.status,op:row.op,threadId:row.threadId} : {status:'unknown'});
+        return;
+      }
       if (url.pathname === '/v1/attachments' || url.pathname === '/v1/commands') {
         const threadId = url.searchParams.get('threadId');
         if (!threadId) throw fail(400,'缺少聊天编号');
@@ -139,7 +223,7 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
       }
       if (request.method === 'DELETE' && url.pathname === '/v1/session') {
         try { await mutateSessions(() => sessions.delete(sessionHash)); } catch { throw fail(500, '撤销失败'); }
-        syncWindows.delete(sessionHash);selections.delete(sessionHash);await uploads.clear(sessionHash);
+        receipts.delete(sessionHash);syncWindows.delete(sessionHash);selections.delete(sessionHash);await uploads.clear(sessionHash);
         changed(); reply(response, 200, { revoked: true }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
@@ -148,11 +232,17 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
         if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
-        if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
-        const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));let operation=idempotency.get(key);
-        if(operation&&operation.payloadHash!==payloadHash)throw fail(409,'操作编号已被其他请求使用');
-        if(!operation){if(idempotency.size>=2000)throw fail(429,'操作缓存已满，请重启服务');operation={payloadHash,promise:Promise.resolve().then(()=>{if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');return bridge.createThread(input);})};idempotency.set(key,operation);}
-        try{const created=await operation.promise;selections.set(sessionHash,created.id);reply(response,200,created);}catch(error){throw fail(error.status||409,error.message);}return;
+        if(!validOperationId(id))throw fail(400,'缺少有效操作编号');
+        const digest=hash(JSON.stringify(['new-thread',input]));
+        try {
+          const created=await forDevice(sessionHash).run(id,digest,'new-thread',input.baseThreadId,()=>{
+            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            return bridge.createThread(input);
+          });
+          if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+          selections.set(sessionHash,created.id);reply(response,200,created);
+        } catch(error){throw fail(error.status||409,error.message);}
+        return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/history') {
         if(historyReads>=2)throw fail(429,'历史正在同步，请稍后重试');historyReads++;
@@ -172,6 +262,7 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
         if (typeof input.threadId !== 'string') throw fail(400, '需要聊天 ID');
         try { await bridge.openThread(input.threadId); } catch (error) { throw fail(error.code === 'THREAD_NOT_FOUND' ? 404 : error.status === 503 ? 503 : 403, error.message); }
         selections.set(sessionHash,input.threadId);
+        bridge.selectPrediction?.(input.threadId);
         changed(); reply(response, 200, { selected: input.threadId }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/state') {
@@ -186,11 +277,12 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
         if (url.searchParams.get('delta') === '1') {
           const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(selections.get(sessionHash) ?? null),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'));
           syncWindows.set(sessionHash, result.baseline);
-          reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, ...result.payload });
-        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, threads: prioritizeThreads(bridge.snapshot(selections.get(sessionHash) ?? null),selections.get(sessionHash)) });
+          reply(response, 200, { ...stateInfo(), ...result.payload });
+        } else reply(response, 200, { ...stateInfo(), threads: prioritizeThreads(bridge.snapshot(selections.get(sessionHash) ?? null),selections.get(sessionHash)) });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
+        validatingCommand = true;
         const input = await body(request);
         if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'interrupt', 'approve', 'model', 'answer', 'compact'].includes(input.op)) throw fail(400, '不支持的操作');
         const messaging = ['start','steer','queue'].includes(input.op);
@@ -212,54 +304,65 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
         }
         if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
         const id = request.headers['idempotency-key'];
-        if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
-        const key = `${sessionHash}:${id}`;
-        const payloadHash = hash(JSON.stringify(input));
-        let operation = idempotency.get(key);
-        if (operation && operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
-        if (!operation) {
-          if (idempotency.size >= 2000) throw fail(429, '操作缓存已满，请重启服务');
-          const prior = locks.get(input.threadId) || Promise.resolve();
-          operation = { payloadHash, promise: prior.catch(() => {}).then(async () => {
-            if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
-            const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name,
-              threadId: input.threadId, op: input.op, requestId: input.requestId, decision: input.decision };
-            try {
-              const dispatch = attachments => {
-                if (!sessions.has(sessionHash)) throw fail(401,'设备授权已撤销');
-                return bridge.command(input.threadId,attachments ? {...input,attachments} : input);
-              };
-              const result = input.attachmentIds?.length
-                ? await uploads.submit(input.attachmentIds,sessionHash,input.threadId,dispatch) : await dispatch();
-              if (input.op === 'answer' && ['desktop-form','delegation'].includes(result?.delivery))
-                action.delivery = result.delivery;
-              server.emit('controlAction', { ...action, ok: true }); return result;
-            } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
-          }) };
-          idempotency.set(key, operation);
-          locks.set(input.threadId, operation.promise);
-          // Both success and failure stay cached: an uncertain mutation is not replayed.
-        }
-        try { reply(response, 200, await operation.promise); }
-        catch (error) { throw fail(error.status || 409, error.message); }
+        if (!validOperationId(id)) throw fail(400, '缺少有效操作编号');
+        validatingCommand = false;
+        const digest = hash(JSON.stringify(['command',input]));
+        try {
+          const value = await forDevice(sessionHash).run(id,digest,input.op,input.threadId,async () => {
+            const prior = locks.get(input.threadId) || Promise.resolve();
+            const work = prior.catch(() => {}).then(async () => {
+              const action = { at:new Date().toISOString(), deviceName:sessions.get(sessionHash)?.name,
+                threadId:input.threadId, op:input.op, requestId:input.requestId, decision:input.decision };
+              let dispatched = false;
+              try {
+                const dispatch = attachments => {
+                  if (!sessions.has(sessionHash)) throw fail(401,'设备授权已撤销');
+                  dispatched = true;
+                  return bridge.command(input.threadId,attachments ? {...input,attachments} : input);
+                };
+                const result = input.attachmentIds?.length
+                  ? await uploads.submit(input.attachmentIds,sessionHash,input.threadId,dispatch) : await dispatch();
+                if (input.op === 'answer' && ['desktop-form','delegation'].includes(result?.delivery))
+                  action.delivery = result.delivery;
+                server.emit('controlAction', { ...action, ok:true }); return result;
+              } catch (error) {
+                if (!dispatched) error.notDelivered = true;
+                server.emit('controlAction', { ...action, ok:false });
+                throw error;
+              }
+            });
+            locks.set(input.threadId,work);
+            try { return await work; }
+            finally { if (locks.get(input.threadId) === work) locks.delete(input.threadId); }
+          });
+          reply(response,200,value);
+        } catch (error) { throw Object.assign(fail(error.status || 409,error.message),{notDelivered:error.notDelivered===true}); }
         return;
       }
       throw fail(404, '接口不存在');
-    } catch (error) { reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
-  });
-  server.requestTimeout = 30000; server.headersTimeout = 10000; server.maxConnections = 40;
+    } catch (error) {
+      reply(response, error.status || 500, { error:error.status ? error.message : '服务请求失败',
+        ...((validatingCommand || error.notDelivered === true) ? {notDelivered:true} : {}) });
+    }
+  };
+  const createListener = () => {
+    const listener = https.createServer({ ...tls, minVersion:'TLSv1.2', maxHeaderSize:8192 }, handle);
+    listener.requestTimeout = 30000; listener.headersTimeout = 10000; listener.maxConnections = 40;
+    return listener;
+  };
+  const server = createListener();
   server.on('close', () => { uploads.clear(); clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
-    createListener() { return https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]); },
+    createListener,
     server,
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },
     rotatePairing() { pairingCode = randomBytes(16).toString('hex'); pairingUntil = now() + pairingTtlMs; attempts.clear(); return { code: pairingCode, expiresAt: pairingUntil }; },
-    listDevices() { return [...sessions.values()].map(device => ({ id: device.tokenHash.slice(0, 24), name: device.name, createdAt: device.createdAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000 })); },
+    listDevices() { return [...sessions.values()].map(device => ({ id: device.tokenHash.slice(0, 24), name: device.name, createdAt: device.createdAt, pairedAt:device.pairedAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000 })); },
     async revokeDevice(id) {
       const key = [...sessions.keys()].find(key => key.slice(0, 24) === id);
       if (!key) throw fail(404, '设备不存在');
-      await mutateSessions(() => sessions.delete(key)); syncWindows.delete(key);selections.delete(key);await uploads.clear(key); changed(); return { revoked: true };
+      await mutateSessions(() => sessions.delete(key)); receipts.delete(key);syncWindows.delete(key);selections.delete(key);await uploads.clear(key); changed(); return { revoked: true };
     },
   };
 }

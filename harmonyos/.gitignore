@@ -1,0 +1,17 @@
+.idea/
+.hvigor/
+.preview/
+.ark-collected/
+.arkui-x/
+.cxx/
+.ets/
+oh_modules/
+build/
+local.properties
+*.hap
+*.app
+*.p7b
+*.cer
+*.csr
+*.p12
+*.local.json

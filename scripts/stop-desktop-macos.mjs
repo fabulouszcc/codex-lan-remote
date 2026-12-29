@@ -10,6 +10,10 @@ async function shutdown() {
   if (!endpoint) return '手机连接后台未运行。';
   const status = await adminCall(endpoint, '/api/status', undefined, 3000);
   if (status.kind !== 'codex-lan-manager' || status.platform !== 'darwin') throw Error();
+  if (status.pluginOwned) {
+    await adminCall(endpoint, '/api/stop', {}, 10000);
+    return '手机连接已暂停。插件仍可打开设置，如需取消下次自动恢复，请关闭「随 Codex 启动」。';
+  }
   const response = await adminCall(endpoint, '/api/shutdown', {}, 10000);
   if (!response.stopping) throw Error();
   for (let i = 0; i < 80; i++) {

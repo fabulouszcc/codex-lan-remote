@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Force -Path $taskRuntime,$taskVendor,$taskScripts,
 Copy-Item -LiteralPath $NodePath -Destination (Join-Path $taskRuntime 'node.exe') -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start-desktop-plugin.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'prepare-desktop-native.ps1') -Destination $taskScripts -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'read-prediction-windows.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-settings-shortcuts.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'configure-desktop-autostart.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-desktop-background.ps1') -Destination $taskScripts -Force

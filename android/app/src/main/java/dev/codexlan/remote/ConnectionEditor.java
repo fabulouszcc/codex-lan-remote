@@ -25,12 +25,12 @@ final class ConnectionEditor {
     private final UiPalette palette;
     private final ConnectionDraft draft;
     private final AppSheet sheet;
-    private final RadioButton lan,et;
+    private final RadioButton lan,et,auto;
     private final EditText address;
     private final TextView hint,history,network,feedback;
     private final List<String> remembered;
     private Dialog dialog;
-    private boolean direct,busy;
+    private boolean direct,busy,automatic;
     private Runnable cancel;
 
     ConnectionEditor(Activity host,String computer,ConnectionDraft draft,List<String> remembered,
@@ -47,6 +47,7 @@ final class ConnectionEditor {
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setBackground(round(palette.dark?0xff171717:0xffeeeeef,16));
         tabs.setPadding(dp(4),dp(4),dp(4),dp(4));
+        auto=tab(tabs,"智能连接");
         lan=tab(tabs,"局域网直连");
         et=tab(tabs,"EasyTier");
         form.addView(tabs);
@@ -89,10 +90,12 @@ final class ConnectionEditor {
         feedback.setVisibility(View.GONE);
         form.addView(feedback);
         direct="lan".equals(initialMode);
-        tabs.check(direct?lan.getId():et.getId());
+        automatic=ConnectionRoutes.AUTO.equals(initialMode);
+        tabs.check(automatic?auto.getId():direct?lan.getId():et.getId());
         select();
         tabs.setOnCheckedChangeListener((group,id)->{
-            draft.edit(direct,address.getText().toString());
+            if(!automatic)draft.edit(direct,address.getText().toString());
+            automatic=id==auto.getId();
             direct=id==lan.getId();
             select();
         });
@@ -101,9 +104,9 @@ final class ConnectionEditor {
             .validate("验证并切换",()->{
                 if(busy)return false;
                 try{
-                    String target=MobileState.connectionAddress(address.getText().toString());
+                    String target=automatic?"":MobileState.connectionAddress(address.getText().toString());
                     working(true);
-                    verify.start(this,direct?"lan":"easytier",target);
+                    verify.start(this,automatic?ConnectionRoutes.AUTO:direct?"lan":"easytier",target);
                 }catch(Exception e){failure("请检查电脑 IP 和端口，例如 192.168.1.10:9443");}
                 return false;
             }).cancel("取消").onDismiss(()->{if(cancel!=null)cancel.run();});
@@ -122,21 +125,24 @@ final class ConnectionEditor {
     }
     private void working(boolean value){
         busy=value;
-        for(View view:new View[]{lan,et,address,network,history})view.setEnabled(!value);
+        for(View view:new View[]{auto,lan,et,address,network,history})view.setEnabled(!value);
         feedback.setVisibility(View.GONE);
         sheet.setPrimaryState(value?"正在验证连接…":"验证并切换",!value);
     }
     private void select(){
-        for(RadioButton choice:new RadioButton[]{lan,et}){
+        for(RadioButton choice:new RadioButton[]{auto,lan,et}){
             choice.setBackground(choice.isChecked()?round(palette.dark?0xff414141:0xffffffff,13):null);
             choice.setTextColor(choice.isChecked()?palette.foreground:palette.muted);
             choice.setTypeface(TranscriptFont.body(),choice.isChecked()?Typeface.BOLD:Typeface.NORMAL);
         }
-        hint.setText(direct?"电脑局域网地址":"电脑 EasyTier 虚拟地址");
+        hint.setText(automatic?"优先使用局域网，断开时尝试 EasyTier。回到 Wi-Fi 后优先直连。\n\n内置组网仅供本应用使用，不占用系统 VPN。手动暂停后需自行恢复。":
+                direct?"电脑局域网地址":"已入网可直接验证。内置组网不占用系统 VPN。\n\n电脑 EasyTier 虚拟地址");
         hint.setLabelFor(address.getId());
-        history.setVisibility(direct&&!remembered.isEmpty()?View.VISIBLE:View.GONE);
+        address.setVisibility(automatic?View.GONE:View.VISIBLE);
+        history.setVisibility(!automatic&&direct&&!remembered.isEmpty()?View.VISIBLE:View.GONE);
         network.setVisibility(direct?View.GONE:View.VISIBLE);
-        fill(draft.address(direct));
+        if(automatic)feedback.setVisibility(View.GONE);
+        else fill(draft.address(direct));
     }
     private String display(String address){return address.startsWith("https://")?address.substring(8):address;}
     private void fill(String value){

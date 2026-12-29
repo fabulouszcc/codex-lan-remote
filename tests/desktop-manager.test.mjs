@@ -11,7 +11,8 @@ import { createManager } from '../desktop/manager.mjs';
 import { ConfigStore, validateConfig, chatScope, assertNoSubnetConflict, dpapi, addresses } from '../desktop/config.mjs';
 import { EasyTierManager } from '../desktop/easytier.mjs';
 import { managerLockOwnerAlive } from '../desktop/manager-lock.mjs';
-import { GatewayRuntime } from '../desktop/runtime.mjs';
+import { GatewayListeners, GatewayRuntime } from '../desktop/runtime.mjs';
+import { pausedForCodex, setFollowCodex } from '../desktop/autostart.mjs';
 test('manager lock rejects a reused PID without killing its unrelated process', async () => {
   const calls=[];
   assert.equal(await managerLockOwnerAlive(123,1000,{kill:(pid,signal)=>calls.push([pid,signal]),startedAt:async()=>5000}),false);
@@ -22,7 +23,7 @@ test('manager lock rejects a reused PID without killing its unrelated process', 
 });
 const assets = new URL('../desktop/web/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
-async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
+async function recoveryFixture(t, { failCount = 2, autoStart = true, platform = 'win32', pluginOwned = false } = {}) {
   const host = addresses()[0]?.address;
   if (!host) { t.skip('No IPv4 interface'); return; }
   const root = await mkdtemp(join(tmpdir(), 'codex-lan-recovery-'));
@@ -31,11 +32,137 @@ async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
   const runtime = { status: () => ({ running }), stop: async () => { running = false; }, start: async () => { if (++calls <= failCount) throw Error('network not ready'); running = true; } };
   const easytier = { status: () => ({ owned: false }), stop: async () => {} };
   const store = { load: async () => saved, public: async () => saved, save: async input => Object.assign(saved, input) };
-  const manager = await createManager({ root, platform:'win32', assets: decodeURIComponent(assets), port: 0, runtime, easytier, store, restoreDelays: [20] });
+  const manager = await createManager({ root, platform, pluginOwned, assets: decodeURIComponent(assets), port: 0, runtime, easytier, store, restoreDelays: [20] });
+  t.after(() => rm(root, {recursive:true,force:true}));
   t.after(() => manager.close());
   const post = (path, body = {}) => fetch(new URL(path, manager.url), { method: 'POST', headers: { authorization: 'Bearer ' + manager.token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { manager, calls: () => calls, post };
+  return { manager, calls: () => calls, post, online: () => { failCount = 0; } };
 }
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function eventually(condition) {
+  const end = Date.now() + 3000;
+  while (!await condition()) { if (Date.now() > end) assert.fail('timed out waiting for recovery'); await delay(10); }
+}
+
+test('an unsuccessful manual retry preserves a pending automatic recovery', async t => {
+  const f = await recoveryFixture(t, {failCount:1000}); if (!f) return;
+  await f.manager.restore();
+  for (let i=0;i<3;i++) assert.equal((await f.post('/api/start')).status,400);
+  const pending = await f.manager.status();
+  assert.equal(pending.recovery.state,'waiting');
+  assert.match(pending.recovery.lastError,/network not ready/);
+  const calls = f.calls();
+  f.online();
+  await eventually(async () => (await f.manager.status()).gateway.running);
+  await delay(70);
+  assert.equal(f.calls(),calls+1);
+  assert.equal((await f.manager.status()).recovery.state,'ready');
+});
+
+test('manual Mac resume clears the per-host pause without modifying launch preferences', async t => {
+  const root = await mkdtemp(join(tmpdir(),'codex-lan-pause-'));
+  const host=addresses()[0]?.address; if (!host) return t.skip('No network interface');
+  await setFollowCodex(root,true);
+  const store = new ConfigStore(root);
+  await store.save({mode:'existing',host,port:9443});
+  let running=false;
+  const runtime={start:async()=>{running=true;},stop:async()=>{running=false;},status:()=>({running})};
+  const manager=await createManager({root,port:0,platform:'darwin',pluginOwned:true,hostPid:process.pid,store,runtime,detectBinary:async()=>''});
+  t.after(async()=>{await manager.close();await rm(root,{recursive:true,force:true});});
+  await manager.restore();
+  const response=await fetch(new URL('/api/stop',manager.url),{method:'POST',headers:{authorization:'Bearer '+manager.token,'content-type':'application/json'},body:'{}'});
+  assert.equal((await response.json()).paused,true);
+  assert.equal(await pausedForCodex(root),true);
+  await manager.restore(); assert.equal(running,false);
+  const resumed=await manager.start();
+  assert.equal(resumed.followCodex,true);
+  assert.equal(resumed.paused,false);
+  assert.equal(running,true);
+  assert.equal(await pausedForCodex(root),false);
+});
+
+test('saving only a name or chat scope retains a secondary LAN setting even while offline',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-dual-config-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const store=new ConfigStore(root);
+  const host='10.219.80.2',lanHost='192.168.251.19';
+  const active={mode:'external',host,port:9443};
+  await writeFile(store.path,JSON.stringify({...active,lanHost}));
+  assert.equal((await store.save({...active,name:'updated'})).lanHost,lanHost);
+  assert.equal((await store.save({...active,threads:[{id:'a'}]})).lanHost,lanHost);
+  assert.equal((await store.save({...active,lanHost:''})).lanHost,'');
+  await assert.rejects(store.save({...active,lanHost:'192.168.251.999'}),/私有/);
+  await assert.rejects(store.save({...active,lanHost:'0.0.0.0'}),/私有/);
+});
+
+test('listeners retry offline and occupied addresses independently and publish only live routes', async t => {
+  const host='10.2.0.1',lanHost='192.168.50.2',port=9443;
+  const online=new Set([host]), occupied=new Set([lanHost]), closed=[];
+  class Listener extends EventEmitter {
+    listen(port, address, callback) {
+      this.host=address;
+      if (occupied.has(address)) return this.emit('error',Object.assign(Error(),{code:'EADDRINUSE'}));
+      this.listening=true; callback();
+    }
+    close(callback) { this.listening=false; closed.push(this.host); callback?.(); }
+    closeAllConnections() {}
+  }
+  const gateway={server:new Listener(),createListener:()=>new Listener()};
+  const published={};
+  const listeners=new GatewayListeners({mode:'external',host,lanHost,port},gateway,published,{
+    interfaces:()=>[...online].map(address=>({address})),interval:25
+  });
+  t.after(()=>listeners.close());
+  await listeners.check();
+  const primary=listeners.bindings.get('easytier');
+  assert.deepEqual(published,{primary:'https://10.2.0.1:9443',easytier:'https://10.2.0.1:9443'});
+  assert.match(listeners.errors.lan,/网卡/);
+  online.add(lanHost);
+  await listeners.check();
+  assert.match(listeners.errors.lan,/占用/);
+  assert.equal(listeners.bindings.get('easytier'),primary);
+  occupied.clear();
+  await eventually(()=>!!published.lan);
+  assert.equal(listeners.bindings.get('easytier'),primary);
+  assert.equal(closed.includes(host),false);
+  const lan=listeners.bindings.get('lan');
+  online.delete(host);
+  await listeners.check();
+  assert.deepEqual(published,{lan:'https://192.168.50.2:9443'});
+  assert.equal(listeners.bindings.get('lan'),lan);
+  assert.match(listeners.errors.easytier,/网卡/);
+  online.add(host);
+  await eventually(()=>!!published.primary);
+  assert.equal(listeners.bindings.get('lan'),lan);
+  assert.deepEqual(listeners.errors,{});
+  await listeners.check('内置 EasyTier 未就绪');
+  assert.equal(published.primary,undefined);
+  assert.equal(listeners.bindings.get('lan'),lan);
+});
+
+test('a failed loopback bind can be retried and the shared gateway closes exactly once', async t => {
+  const host='127.0.0.1';
+  const occupied=http.createServer();
+  await new Promise((resolve,reject)=>{occupied.once('error',reject);occupied.listen(0,host,resolve);});
+  const port=occupied.address().port;
+  t.after(()=>{if(occupied.listening)occupied.close();});
+  let disposed=0;
+  const published={}, gateway={server:http.createServer(),createListener:()=>http.createServer((req,res)=>res.end('ok'))};
+  gateway.server.on('close',()=>disposed++);
+  const listeners=new GatewayListeners({mode:'existing',host,port},gateway,published,{interfaces:()=>[{address:host}],interval:50});
+  try {
+    await listeners.check();
+    assert.match(listeners.errors.lan,/占用/);
+    assert.equal(disposed,0);
+    await new Promise(resolve=>occupied.close(resolve));
+    await eventually(()=>!!published.lan);
+    assert.equal(published.lan,published.primary);
+    assert.equal(await (await fetch('http://'+host+':'+port)).text(),'ok');
+    assert.equal(disposed,0);
+  } finally { await listeners.close(); }
+  assert.equal(disposed,1);
+});
 
 test('login restore retries a late network until the gateway is listening', async t => {
   const f = await recoveryFixture(t); if (!f) return;
@@ -66,6 +193,49 @@ test('saving disabled auto-start cancels pending recovery and does not start a g
 test('an opted-out login never starts the saved connection', async t => {
   const f = await recoveryFixture(t, { autoStart: false }); if (!f) return;
   await f.manager.restore(); await new Promise(resolve => setTimeout(resolve, 50)); assert.equal(f.calls(), 0);
+});
+
+test('Mac startup is a separate, authenticated preference and only restores a plugin-owned manager', async t => {
+  const f = await recoveryFixture(t, {platform:'darwin', autoStart:false, pluginOwned:true}); if (!f) return;
+  const path = '/api/follow-codex';
+  const initial = await f.manager.status();
+  assert.equal(initial.followCodex, false);
+  assert.equal(initial.pluginOwned, true);
+  await f.manager.restore();
+  assert.equal(f.calls(), 0);
+  assert.equal((await fetch(new URL(path, f.manager.url), {method:'POST'})).status,401);
+  for (const body of [{enabled:'true'},{enabled:1},{enabled:true,port:8080},{}])
+    assert.equal((await f.post(path,body)).status,400);
+  const enabled = await (await f.post(path,{enabled:true})).json();
+  assert.equal(enabled.followCodex,true);
+  assert.deepEqual(enabled.config,initial.config);
+  assert.equal(f.calls(),0);
+  await f.manager.restore();
+  const deadline=Date.now()+2500;
+  while (!(await f.manager.status()).gateway.running && Date.now() < deadline) await new Promise(resolve=>setTimeout(resolve,15));
+  assert.equal(f.calls(),3);
+  const disabled = await (await f.post(path,{enabled:false})).json();
+  assert.equal(disabled.followCodex,false);
+  assert.equal(disabled.gateway.running,true);
+  assert.deepEqual(disabled.config,initial.config);
+  const manual = await recoveryFixture(t,{platform:'darwin',autoStart:false});
+  assert.equal((await manual.post(path,{enabled:true})).status,200);
+  await manual.manager.restore();
+  assert.equal(manual.calls(),0);
+  const win = await recoveryFixture(t);
+  assert.equal((await win.post(path,{enabled:true})).status,400);
+});
+
+test('turning off Mac follow during startup cancels network retries', async t => {
+  const f=await recoveryFixture(t,{platform:'darwin',pluginOwned:true,autoStart:false,failCount:999}); if (!f) return;
+  await f.post('/api/follow-codex',{enabled:true});
+  await f.manager.restore();
+  assert.equal((await f.manager.status()).recovery.state,'waiting');
+  await f.post('/api/follow-codex',{enabled:false});
+  const calls=f.calls();
+  await new Promise(resolve=>setTimeout(resolve,75));
+  assert.equal(f.calls(),calls);
+  assert.equal((await f.manager.status()).recovery.state,'idle');
 });
 
 test('saving auto-start synchronizes only the explicitly configured manager integration', async t => {
@@ -151,6 +321,100 @@ test('paired phones get all chats by default while older explicit lists stay res
   assert.equal(chatScope({ threads, allowSelectedChats: true }).allowSelectedChats, true);
   for (const bad of [{ allowSelectedChats: false }, { allowSelectedChats: 'false' }, { threads: {} }, { threads: [{}] }]) {
     assert.throws(() => chatScope(bad), /聊天/);
+  }
+});
+
+async function testApi(t, options = {}) {
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-manager-api-'));
+  const store=new ConfigStore(root);
+  const runtime={
+    starts:0,
+    async start(config){this.starts++; if(this.fail)throw Error('test port occupied'); this.active={config};},
+    async stop(){this.active=null;},
+    status(){return {running:!!this.active};}
+  };
+  const manager=await createManager({root,platform:'win32',store,runtime,port:0,detectBinary:async()=>'',restoreDelays:[20],...options});
+  t.after(async()=>{await manager.close();await rm(root,{recursive:true,force:true});});
+  const post=(name,body)=>fetch(new URL('/api/'+name,manager.url),{method:'POST',headers:{authorization:'Bearer '+manager.token,'content-type':'application/json'},body:JSON.stringify(body)});
+  return {manager,store,runtime,post};
+}
+
+test('two settings windows cannot overwrite or apply a newer revision and saved scope remains distinct until applied',async t=>{
+  const host=addresses()[0]?.address; if(!host)return t.skip('No network interface');
+  const {manager,post,runtime}=await testApi(t);
+  const empty=await manager.status();
+  assert.equal(empty.activeScope,null);
+  assert.equal(typeof empty.configRevision,'string');
+  const profile={host,mode:'existing',port:9443,allowSelectedChats:true};
+  const saved=await (await post('config',{...profile,expectedRevision:empty.configRevision})).json();
+  assert.notEqual(saved.configRevision,empty.configRevision);
+  const started=await (await post('start',{expectedRevision:saved.configRevision})).json();
+  assert.equal(started.pendingApply,false);
+  assert.equal(started.activeScope.allowSelectedChats,true);
+  const restricted={...profile,allowSelectedChats:false,threads:[{id:'fixture'}],expectedRevision:saved.configRevision};
+  const edit=await (await post('config',restricted)).json();
+  const pending=await manager.status();
+  assert.equal(pending.pendingApply,true);
+  assert.equal(pending.activeScope.allowSelectedChats,true);
+  assert.equal(pending.config.allowSelectedChats,false);
+  assert.equal(pending.configRevision,edit.configRevision);
+  for(const name of ['config','pairing','start']) {
+    const response=await post(name,{...profile,expectedRevision:saved.configRevision});
+    assert.equal(response.status,409);
+    assert.match((await response.json()).error,/其他窗口/);
+  }
+  assert.equal(runtime.starts,1);
+  runtime.fail=true;
+  assert.equal((await post('start',{expectedRevision:edit.configRevision})).status,400);
+  assert.equal((await manager.status()).pendingApply,true);
+  runtime.fail=false;
+  const applied=await (await post('start',{expectedRevision:edit.configRevision})).json();
+  assert.equal(applied.pendingApply,false);
+  assert.equal(applied.activeScope.allowSelectedChats,false);
+  assert.deepEqual(applied.activeScope.threads.map(t=>t.id),['fixture']);
+});
+
+test('an oversized bundled QR rejects both new and retained UTF-8 secrets before saving or starting',async t=>{
+  const secret='密'.repeat(300);
+  const {post,store,runtime}=await testApi(t,{decryptSecret:async cipher=>{assert.equal(cipher,'encrypted');return secret;}});
+  const previous={host:'192.168.25.22',mode:'existing',port:9443,secretCipher:'encrypted'};
+  await writeFile(store.path,JSON.stringify(previous));
+  const config={host:'10.19.80.2',mode:'bundled',port:9443,easytier:{cidr:'10.19.80.2/24',name:'测试',peers:Array.from({length:14},(_,i)=>'tcp://'+i+'.'+'n'.repeat(55)+'.invalid:11010')}};
+  for(const networkSecret of [secret,'']) {
+    const response=await post('pairing',{mode:'bundled',apply:true,rotate:true,config:{...config,networkSecret}});
+    assert.equal(response.status,400);
+    const {error}=await response.json();
+    assert.match(error,/过长.*前 \d+ 个节点/);
+    assert.equal(error.includes(secret),false);
+    assert.deepEqual(await store.load(),previous);
+    assert.equal(runtime.starts,0);
+  }
+});
+
+test('only an opted-in, managed Windows ET restarts after unexpected exit, and stop cancels recovery',async t=>{
+  const host=addresses().find(row=>!/\.(0|255)$/.test(row.address))?.address;
+  if(!host)return t.skip('No usable network interface');
+  for(const autoStart of [false,true]) {
+    let launches=0;
+    const easytier=Object.assign(new EventEmitter(),{
+      status(){return {owned:!!this.child};},
+      async start(){launches++;this.child={};},async stop(){this.child=null;},
+      lose(){this.child=null;this.emit('unexpectedExit');}
+    });
+    const {manager,store,post,runtime}=await testApi(t,{easytier});
+    await store.save({host,mode:'bundled',port:9443,autoStart,easytier:{name:'fixture',cidr:host+'/24',peers:['tcp://test.invalid:11010']}});
+    await manager.start();
+    easytier.lose();
+    await eventually(async()=>!(await manager.status()).gateway.running);
+    if(autoStart){
+      await eventually(()=>launches===2);
+      assert.equal(runtime.status().running,true);
+      easytier.lose();
+      await post('stop',{});
+    }
+    await delay(90);
+    assert.equal(launches,autoStart?2:1);
+    assert.equal(runtime.status().running,false);
   }
 });
 test('new LAN profiles persist all chats without requiring IDs', async t => {
@@ -246,7 +510,7 @@ test('macOS saves the selected desktop binary and rejects unsupported operations
   });
   const state = await manager.status();
   assert.equal(state.platform,'darwin');
-  assert.deepEqual(state.capabilities,{bundledEasyTier:false,elevate:false,autoStart:false});
+  assert.deepEqual(state.capabilities,{bundledEasyTier:false,elevate:false,autoStart:false,followCodex:true});
   assert.equal(state.easytier.owned,false);
   assert.equal(state.detectedCodexBinary,binary);
   for (const route of ['elevate','easytier-stop']) assert.equal((await post(route)).status,400);

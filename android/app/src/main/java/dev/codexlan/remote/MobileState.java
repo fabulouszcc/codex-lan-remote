@@ -263,6 +263,7 @@ final class MobileState {
         while(keys.hasNext()){String key=keys.next();result.put(key,source.get(key));}return result;
     }
     private static void clearLiveRequests(JSONObject thread) throws Exception {
+        thread.remove("promptSuggestion");
         thread.put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray())
             .put("attentionRequests", new JSONArray()).put("queuedMessages", new JSONArray()).put("queueReadable", false);
     }

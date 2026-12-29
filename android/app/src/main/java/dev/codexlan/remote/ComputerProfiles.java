@@ -76,6 +76,34 @@ final class ComputerProfiles {
     private JSONObject active() { return computers.optJSONObject(document.optString("active")); }
     JSONObject load() throws Exception { return copy(active()); }
 
+    // Attach the previous session only to a request for that exact pinned
+    // computer. Never put the credential into a QR, draft or pending request.
+    JSONObject pairingBody(String fingerprint, String code, String model) throws Exception {
+        JSONObject body = new JSONObject().put("code", code).put("name", model);
+        JSONObject prior = computers.optJSONObject(fingerprint);
+        if (prior != null && fingerprint.equals(pin(prior))) {
+            String token = prior.getString("token");
+            if (token.matches("[a-f0-9]{64}")) body.put("replaceToken", token);
+        }
+        return body;
+    }
+
+    // Only explicit ET destinations are eligible, including when LAN is selected.
+    // Do not share the profile document, network credentials or tokens with the router.
+    java.util.Map<String,String> etTargets() {
+        java.util.Map<String,String> result = new java.util.LinkedHashMap<>();
+        for (Iterator<String> keys = computers.keys(); keys.hasNext();) {
+            String id=keys.next();
+            JSONObject row=computers.optJSONObject(id);
+            if (row==null || !id.equals(row.optString("fingerprint"))) continue;
+            JSONObject addresses=row.optJSONObject("addresses");
+            String endpoint=addresses==null?"":addresses.optString("easytier");
+            if ("easytier".equals(row.optString("networkMode"))) endpoint=row.optString("address",endpoint);
+            if (!endpoint.isEmpty()) result.put(id,endpoint);
+        }
+        return result;
+    }
+
     JSONArray list() throws Exception {
         JSONArray rows = new JSONArray();
         for (Iterator<String> keys = computers.keys(); keys.hasNext();) {
@@ -177,9 +205,27 @@ final class ComputerProfiles {
     }
 
     boolean changeAddress(String id, String expectedAddress, String address, String mode) throws Exception {
+        return changeAddress(id, expectedAddress, address, mode, false);
+    }
+
+    boolean changeAddress(String id, String expectedAddress, String address, String mode, boolean autoRoute) throws Exception {
         if (!matches(id, expectedAddress)) return false;
-        setAddress(require(id), address, mode);
+        JSONObject row = require(id);
+        setAddress(row, address, mode);
+        row.put("autoRoute", autoRoute);
         return true;
+    }
+
+    // A background probe must not revert a manual selection, even if the
+    // user kept exactly the same destination but disabled automatic switching.
+    boolean acceptProbe(JSONObject previous, String address, String mode) throws Exception {
+        if (previous == null || active() == null) return false;
+        for (String key : new String[]{"fingerprint", "address", "token", "networkMode"})
+            if (!active().optString(key).equals(previous.optString(key))) return false;
+        boolean automatic = active().optBoolean("autoRoute");
+        if (automatic != previous.optBoolean("autoRoute")) return false;
+        if (!automatic && (!"lan".equals(mode) || !"lan".equals(active().optString("networkMode")))) return false;
+        return changeAddress(previous.getString("fingerprint"), previous.getString("address"), address, mode, automatic);
     }
 
     boolean rememberLan(String id, String address) throws Exception {

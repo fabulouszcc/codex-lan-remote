@@ -2,39 +2,68 @@
   color-scheme:light dark;
   --bg:#f6f7f8; --panel:#fff; --ink:#202428; --soft:#626970; --line:#dfe3e6;
   --selected:#eef0f2; --control:#fafbfc; --focus:#3773dc; --ok:#107459; --warn:#af372a;
-  --success:#edf8f3; --shadow:0 1px 3px #171c230c;
+  --success:#edf8f3; --shadow:0 1px 3px #171c230c; --amber:#965310; --notice:#fff6e7;
 }
 @media (prefers-color-scheme:dark) {
   :root {
     --bg:#171819; --panel:#202123; --ink:#f4f4f5; --soft:#b2b5bd; --line:#383b40;
     --selected:#303237; --control:#26272a; --focus:#88adff; --ok:#70d9af; --warn:#ffa18f;
-    --success:#19372d; --shadow:0 1px 4px #0003;
+    --success:#19372d; --shadow:0 1px 4px #0003; --amber:#f2bc76; --notice:#372b1f;
   }
 }
 * { box-sizing:border-box }
 [hidden] { display:none!important }
 body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",system-ui,sans-serif }
-main { width:min(100%,736px); padding:30px 24px; margin:auto }
+main { width:min(100%,692px); padding:24px 20px; margin:auto }
 header,.line,.inline,.check,.actions,.device,footer { display:flex; align-items:center; gap:10px }
 header,.line,.device,footer { justify-content:space-between }
-header { margin:0 2px 18px }
+header { margin:0 2px 14px }
+.identity { display:flex; align-items:center; gap:11px }
+.symbol { background:var(--ink); color:var(--panel); border-radius:11px; padding:4px; flex:none }
 header>div,.line>div,.device>div { min-width:0; overflow-wrap:anywhere }
 h1,h2,b,legend,summary { font-weight:600 }
 h1,h2,p { margin:0 }
-h1 { font-size:23px; letter-spacing:-.4px }
+h1 { font-size:20px; line-height:1.25; letter-spacing:-.35px }
 h2 { font-size:16px }
 p,small,footer,.event,#accessHint { font-size:13px; color:var(--soft); overflow-wrap:anywhere }
 small,p { display:block; margin-top:4px; font-weight:400 }
-.badge { display:inline-flex; gap:6px; align-items:center; white-space:nowrap; color:var(--soft); font-size:12px }
+#computer { margin-top:2px }
+.badge { display:inline-flex; gap:6px; align-items:center; white-space:nowrap; color:var(--soft); font-size:12px; font-weight:500; border-radius:6px; padding:4px 8px; background:var(--selected) }
 .badge:before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
 .badge.online,#feedback,#paired { color:var(--ok) }
+.badge.online { background:var(--success) }
+.badge.caution { background:var(--notice) }
 #feedback:not(:empty),#paired { padding:10px 14px; border:1px solid var(--line); border-radius:9px; font-size:13px; overflow-wrap:anywhere }
 #feedback:not(:empty) { position:sticky; z-index:3; top:8px; background:var(--panel); margin-bottom:12px }
 #paired { background:var(--success); margin-top:12px; border:0 }
 #feedback.error,.error { color:var(--warn) }
-.group { background:var(--panel); border-radius:15px; padding:19px 21px; border:1px solid var(--line); margin:0 0 14px; min-width:0; box-shadow:var(--shadow) }
+.group { background:var(--panel); border-radius:15px; padding:17px 18px; border:1px solid var(--line); margin:0 0 12px; min-width:0; box-shadow:var(--shadow) }
 #advanced,.device+.device { border-top:1px solid var(--line); margin-top:16px; padding-top:14px }
-.status { border-bottom:1px solid var(--line); margin-bottom:14px; padding-bottom:14px }
+.overview { font-size:13px; overflow-wrap:anywhere }
+.health { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin:12px 0; padding:10px 0; background:var(--control); border-radius:10px }
+.health div { text-align:center; min-width:0 }
+.health div + div { border-left:1px solid var(--line) }
+.health dt { font-size:12px; color:var(--soft) }
+.health dd { margin:2px 0 0; font-weight:550 }
+.ok { color:var(--ok) }
+.caution,#retryNotice { color:var(--amber) }
+#service { display:flex; flex-wrap:wrap; gap:2px 12px; color:var(--soft); font-size:12px }
+#service b { font-weight:400 }
+#address { font:12px/1.55 ui-monospace,monospace; margin:0; white-space:pre-wrap }
+.scope { margin-top:6px }
+#activeScope { font-weight:500 }
+#scopeDetails { margin-top:5px }
+#scopeDetails summary { font-weight:400; color:var(--soft); font-size:12px }
+#scopeList { white-space:pre-wrap; font-size:12px }
+#configConflict,#diagnosis { margin-top:12px; border-radius:10px; padding:12px }
+#configConflict { background:var(--notice) }
+#configConflict b { color:var(--amber) }
+#configConflict .actions { margin-top:9px }
+#diagnosis { background:var(--control) }
+#diagnosis small { white-space:pre-line; margin-top:6px }
+#nextStep { color:var(--ink); margin:9px 0 }
+#stop { margin-left:auto; color:var(--soft) }
+.actions.overview-actions { margin-top:11px }
 fieldset { border:0; padding:0; margin:0; min-width:0 }
 label,legend,summary,.line b { font-size:13px; display:block; padding:0; font-weight:500 }
 input,select,textarea,button { font:inherit; color:inherit; border:1px solid var(--line); border-radius:8px; background:var(--control); min-width:0 }
@@ -58,13 +87,28 @@ textarea { resize:vertical; font:12px/1.6 ui-monospace,monospace }
 #access label { margin-top:8px }
 .check { font-weight:400; cursor:pointer; align-items:start }
 input[type=checkbox] { accent-color:var(--ink); margin:2px 0 0; width:15px; height:15px; flex:none }
+#followCodexRow,#autoStartRow { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; align-items:center; cursor:pointer; border-top:1px solid var(--line); margin-top:13px; padding-top:12px }
+#followCodexRow small,#autoStartRow small { font-size:12px; margin-top:3px }
+.startup-title { display:flex; flex-wrap:wrap; align-items:center; gap:4px 9px; font-size:14px }
+#runMode { color:var(--soft); background:var(--selected); padding:2px 8px; border-radius:8px; font-size:12px }
+#runMode.online { color:var(--ok); background:var(--success) }
+input[role=switch] { appearance:none; width:42px; height:24px; margin:0; border:none; border-radius:16px; background:var(--soft); cursor:pointer }
+input[role=switch]::before { content:""; display:block; width:18px; height:18px; margin:3px; border-radius:50%; background:var(--panel) }
+input[role=switch]:checked { background:var(--ok) }
+input[role=switch]:checked::before { transform:translateX(18px) }
+input[role=switch]:disabled { opacity:.55; cursor:default }
+@media(forced-colors:active){
+  input[role=switch] { appearance:auto }
+  input[role=switch]::before { display:none }
+}
 .two { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:14px }
 details label,#bundled label { margin-top:12px }
 summary { display:list-item; cursor:pointer; user-select:none; font-weight:500 }
 summary::marker { color:var(--soft) }
 #accessHint { margin-left:10px; font-weight:400; font-size:12px }
 .actions { flex-wrap:wrap; margin:16px 0 0; gap:8px }
-button { padding:7px 13px; font-size:13px; font-weight:500; cursor:pointer; white-space:nowrap }
+button { padding:7px 13px; font-size:13px; font-weight:500; cursor:pointer; max-width:100%; overflow-wrap:anywhere }
+.line button,.device button { flex:none }
 button.icon { padding:0; height:36px; width:36px; flex:none; display:grid; place-items:center }
 button.primary { background:var(--ink); color:var(--bg); border-color:var(--ink); font-weight:600 }
 button.primary:hover { opacity:.86 }
@@ -84,17 +128,32 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-vi
 footer { padding:2px; font-size:11.5px; flex-wrap:wrap }
 @media(max-width:540px){
   main { padding:16px 10px }
-  .group { padding:15px }
+  .group { padding:14px }
   .two { grid-template-columns:minmax(0,1fr); gap:0 }
   header { margin:0 3px 12px }
   .line { flex-wrap:wrap; gap:7px }
   .line>div { flex:1 1 150px }
   #pairing { grid-template-columns:minmax(0,1fr); gap:12px }
   #qr { width:min(100%,320px); margin:auto }
-  #mainActions button { flex-basis:150px }
+  #mainActions button { flex-basis:105px; padding:9px 7px }
   .tabs span { font-size:12px; padding:8px 2px }
 }
-@media(max-width:350px){
+@media(max-width:390px){
+  main { padding:12px 8px }
+  .group { padding:12px; border-radius:12px }
+  .health dd { font-size:12px }
+  .overview-actions button { padding:7px 8px; font-size:12px }
+  .actions.overview-actions { gap:5px }
+  #service b { display:none }
+  .identity { gap:7px }
+  .symbol { width:31px; height:31px }
+  h1 { font-size:18px }
+  h2 { font-size:15px }
+}
+@media(max-width:320px){
+  .health { grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:8px }
+  .health div:nth-child(3) { border-left:none }
   .tabs { flex-wrap:wrap }
   .tabs label { flex-basis:100% }
+  .device { flex-wrap:wrap }
 }

@@ -27,14 +27,18 @@ export function chatScope(value, maxThreads = 24) {
   }
   return { allowSelectedChats, threads: threads.map(row => ({ id: row.id, name: String(row.name || '桌面聊天').slice(0, 80) })) };
 }
-export function validateConfig(value) {
+// Only an already selected address may survive an offline adapter. A new
+// address must still belong to this machine when the user selects it.
+export function validateConfig(value, previous = null) {
   if (!value || !['existing', 'external', 'bundled'].includes(value.mode)) throw Error('请选择局域网或 EasyTier 连接');
   const host = String(value.host || '').trim();
   if (isIP(host) !== 4 || host === '0.0.0.0' || host.startsWith('127.') || host.startsWith('169.254.')) throw Error('请输入本机可达的局域网或虚拟 IPv4 地址');
-  if (value.mode !== 'bundled' && !addresses().some(row => row.address === host)) throw Error('该 IP 不属于本机网卡，请填写电脑的本机地址');
+  if (value.mode !== 'bundled' && !(previous?.host === host && previous.mode === value.mode) &&
+      !addresses().some(row => row.address === host)) throw Error('该 IP 不属于本机网卡，请填写电脑的本机地址');
   const port = Number(value.port);
   const lanHost=String(value.lanHost || '').trim();
-  if(lanHost && (!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lanHost) || !addresses().some(row=>row.address===lanHost))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
+  if (lanHost && (isIP(lanHost) !== 4 || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lanHost) ||
+      (previous?.lanHost !== lanHost && !addresses().some(row => row.address === lanHost)))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('远控端口应在 1024–65535 之间');
   const et = value.easytier || {};
   const safe = { mode: value.mode, host, port, lanHost, name: String(value.name || 'Codex 电脑').slice(0, 60),
@@ -95,13 +99,14 @@ export function dpapi(value, decrypt = false) {
 export class ConfigStore {
   constructor(root) { this.root = root; this.path = join(root, 'config.local.json'); }
   async load() { return readJson(this.path, null); }
-  async public() { const value = await this.load(); if (!value) return null; const { secretCipher, ...config } = value; return { ...config, profiles: networkProfiles(value), hasSecret: !!secretCipher }; }
+  async public(value) { if (value === undefined) value = await this.load(); if (!value) return null; const { secretCipher, ...config } = value; return { ...config, profiles: networkProfiles(value), hasSecret: !!secretCipher }; }
   async save(input) {
     const prior = await this.load();
     // LAN/external edits cannot overwrite the separately owned bundled ET profile.
     const keepScope = prior?.threads?.length && input.allowSelectedChats === undefined && input.threads === undefined;
     const next = validateConfig({ ...input, ...(keepScope ? chatScope(prior) : {}),
-      easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: '' });
+      easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier,
+      lanHost: input.lanHost === undefined ? prior?.lanHost : input.lanHost }, prior);
     next.profiles = { ...networkProfiles(prior), [next.mode]: { host: next.host, port: next.port } };
     const supplied = next.mode === 'bundled' ? input.networkSecret : undefined;
     if (supplied !== undefined && (typeof supplied !== 'string' || supplied.length > 512)) throw Error('组网密钥最多 512 字符');

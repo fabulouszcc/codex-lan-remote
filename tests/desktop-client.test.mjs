@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,9 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
-import { dataRoot, ensureManager, restoreAutoStart } from '../desktop/client.mjs';
+import { setTimeout as wait } from 'node:timers/promises';
+import { adminCall, dataRoot, ensureManager, followManager, restoreAutoStart } from '../desktop/client.mjs';
+import { setFollowCodex } from '../desktop/autostart.mjs';
 import { desktopVersion } from '../desktop/version.mjs';
 
 test('macOS stores its own identity under Application Support and honors an explicit data root', () => {
@@ -23,7 +25,6 @@ test('Windows background entry does not launch a daemon when auto-start is disab
   await writeFile(join(root,'config.local.json'),'{"autoStart":false}');
   const child=spawn(process.execPath,[fileURLToPath(new URL('../desktop/background.mjs',import.meta.url)),'--data',root],{windowsHide:true,stdio:['ignore','ignore','ignore']});
   const [code]=await once(child,'exit');assert.equal(code,0);
-  const {readFile}=await import('node:fs/promises');
   const status=JSON.parse(await readFile(join(root,'background-status.local.json'),'utf8'));
   assert.equal(status.enabled,false);
   await assert.rejects(readFile(join(root,'manager.local.json')),{code:'ENOENT'});
@@ -80,4 +81,140 @@ test('MCP initialize reports the manifest version and only restores an opted-in 
   // Allow bootstrap to finish before closing its parent. No extra protocol frames.
   await new Promise(resolve=>setTimeout(resolve,200));assert.equal(replies.length,2);
   child.stdin.end();await once(child,'exit');
+});
+
+async function macStatusClient(t, root, initializeOnly = false) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../desktop/mcp.mjs', import.meta.url))], {
+    env: { ...process.env, CODEX_LAN_DATA_DIR:root, CODEX_LAN_MANAGER_PORT:'0' },
+    stdio: ['pipe', 'pipe', 'ignore']
+  });
+  const exited = once(child, 'exit');
+  const lines = createInterface({ input:child.stdout });
+  t.after(() => {
+    lines.close();
+    if (child.exitCode === null && !child.signalCode) child.kill();
+  });
+  const reply = once(lines, 'line');
+  child.stdin.write(JSON.stringify({ jsonrpc:'2.0', id:1, ...(initializeOnly
+    ? { method:'initialize',params:{protocolVersion:'2024-11-05'} }
+    : { method:'tools/call', params:{name:'phone_connection_status'} }) }) + '\n');
+  const response = JSON.parse((await reply)[0]);
+  assert.equal(response.id, 1);
+  assert.ok(!response.result.isError);
+  if (initializeOnly) assert.equal(response.result.serverInfo.name,'codex-lan-desktop');
+  else assert.equal(JSON.parse(response.result.content[0].text).gateway.running, false);
+  return {child, exited};
+}
+
+const mac = { skip:process.platform !== 'darwin', timeout:15000 };
+test('Mac bootstrap requires an explicit opt-in, a saved profile and an attached MCP host', async t => {
+  const f = await fixture(t);
+  const options = {mcpChildren:new Set()};
+  await setFollowCodex(f.root,true);
+  assert.equal(await restoreAutoStart(f.root,'darwin',options),null);
+  await writeFile(join(f.root,'config.local.json'),'{"autoStart":false}');
+  assert.equal(await restoreAutoStart(f.root,'darwin'),null);
+  for (const invalid of ['{"enabled":"true"}','{','{"enabled":false}']) {
+    await writeFile(join(f.root,'codex-start.local.json'),invalid);
+    assert.equal(await restoreAutoStart(f.root,'darwin',options),null);
+  }
+  assert.equal(f.requests(),0);
+  await setFollowCodex(f.root,true);
+  assert.equal((await restoreAutoStart(f.root,'darwin',options)).origin,f.endpoint.origin);
+  assert.equal(f.requests(),1);
+});
+
+test('Mac MCP initialize alone retries an offline adapter, respects pause, and hands off on owner exit', mac, async t => {
+  const prior = process.env.CODEX_LAN_MANAGER_PORT;
+  process.env.CODEX_LAN_MANAGER_PORT='0';
+  t.after(()=>{ if(prior===undefined) delete process.env.CODEX_LAN_MANAGER_PORT; else process.env.CODEX_LAN_MANAGER_PORT=prior; });
+  const root = await mkdtemp(join(tmpdir(),'codex-lan-mcp-restore-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const saved = '{"mode":"external","host":"192.0.2.24","port":9443,"lanHost":"192.0.2.25","autoStart":false}';
+  await writeFile(join(root,'config.local.json'),saved);
+  await setFollowCodex(root,true);
+  const file = join(root,'manager.local.json');
+  async function waitForOwner() {
+    for (let i=0;i<100;i++) {
+      const endpoint=await readFile(file,'utf8').then(JSON.parse).catch(()=>null);
+      if (endpoint) {
+        const state = await adminCall(endpoint,'/api/status').catch(()=>null);
+        if (state?.recovery.state === 'waiting') return endpoint;
+      }
+      await wait(35);
+    }
+    assert.fail('no plugin-owned manager waiting for its adapter');
+  }
+  const owner = await macStatusClient(t,root,true);
+  const first = await waitForOwner();
+  assert.equal((await adminCall(first,'/api/status')).pluginOwned,true);
+  await adminCall(first,'/api/stop',{});
+  const mcpChildren=new Set();
+  const stop = followManager({root,mcpChildren,interval:40});
+  t.after(async()=>{ await stop(); for (const child of mcpChildren) if (child.connected) child.disconnect(); });
+  await wait(180);
+  assert.equal((await adminCall(first,'/api/status')).recovery.state,'idle');
+  assert.equal(mcpChildren.size,0);
+  owner.child.stdin.end();
+  await owner.exited;
+  await wait(250);
+  await assert.rejects(stat(file), {code:'ENOENT'});
+  assert.equal(mcpChildren.size,0);
+  // Even explicitly opening the settings/status tool must preserve a pause.
+  const settings = await macStatusClient(t,root);
+  const pausedEndpoint = JSON.parse(await readFile(file,'utf8'));
+  const state = await adminCall(pausedEndpoint,'/api/status');
+  assert.equal(state.paused,true);
+  assert.equal(state.recovery.state,'idle');
+  settings.child.stdin.end();
+  await settings.exited;
+  // Simulate a terminated desktop host without ever killing a real process.
+  await writeFile(join(root,'codex-pause.local.json'),JSON.stringify({pid:0,at:0}));
+  const second = await waitForOwner();
+  assert.notEqual(second.pid,first.pid);
+  assert.equal((await adminCall(second,'/api/status')).followCodex,true);
+  assert.equal(await readFile(join(root,'config.local.json'),'utf8'),saved);
+  await adminCall(second,'/api/follow-codex',{enabled:false});
+  await stop();
+  for (const child of mcpChildren) {
+    const exited=once(child,'exit');
+    child.disconnect();
+    assert.equal((await exited)[0],0);
+  }
+  await assert.rejects(stat(file),{code:'ENOENT'});
+  await assert.rejects(stat(join(root,'secrets')),{code:'ENOENT'});
+});
+test('Mac MCP status owns a foreground manager and closing a second client leaves it intact', mac, async t => {
+  const root = await mkdtemp(join(tmpdir(),'codex-lan-mcp-owner-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const file = join(root, 'manager.local.json');
+  const owner = await macStatusClient(t, root);
+  const endpoint = JSON.parse(await readFile(file, 'utf8'));
+  const state = await adminCall(endpoint, '/api/status');
+  assert.equal(state.foreground, true);
+  assert.equal(state.gateway.running, false);
+  assert.equal(state.config, null);
+  const guest = await macStatusClient(t, root);
+  guest.child.stdin.end();
+  assert.equal((await guest.exited)[0], 0);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).pid, endpoint.pid);
+  assert.equal((await adminCall(endpoint, '/api/status')).gateway.running, false);
+  owner.child.stdin.end();
+  assert.equal((await owner.exited)[0], 0);
+  for (const item of ['manager.local.json','manager.lock','config.local.json'])
+    await assert.rejects(stat(join(root,item)), {code:'ENOENT'});
+});
+
+test('Mac manager removes its own endpoint and lock when its MCP owner terminates without EOF', mac, async t => {
+  const root = await mkdtemp(join(tmpdir(),'codex-lan-mcp-loss-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const owner = await macStatusClient(t, root);
+  const file = join(root,'manager.local.json');
+  await stat(file);
+  owner.child.kill('SIGTERM');
+  assert.equal((await owner.exited)[1], 'SIGTERM');
+  const lock = join(root,'manager.lock');
+  for (let i = 0; i < 100 && await stat(lock).catch(() => null); i++) await wait(50);
+  await assert.rejects(stat(file), {code:'ENOENT'});
+  await assert.rejects(stat(lock), {code:'ENOENT'});
 });

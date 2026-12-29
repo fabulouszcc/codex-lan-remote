@@ -59,6 +59,93 @@ async function createCertificate(input) {
     child.stdin.end(JSON.stringify(input));
   });
 }
+function closeServer(server) {
+  const closed = new Promise(resolve => server.close(resolve));
+  server.closeAllConnections();
+  return closed;
+}
+
+// Keep the shared gateway alive while individual interfaces come and go.
+// A listener can only bind the exact address already chosen by the user.
+export class GatewayListeners {
+  constructor(config, gateway, published, { interfaces = addresses, interval = 5000 } = {}) {
+    this.config = config;
+    this.gateway = gateway;
+    this.published = published;
+    this.interfaces = interfaces;
+    this.interval = interval;
+    this.bindings = new Map();
+    this.errors = {};
+    this.pending = Promise.resolve();
+    this.targets = [{ key:config.mode === 'existing' ? 'lan' : 'easytier', host:config.host, primary:true }];
+    if (config.mode !== 'existing' && config.lanHost && config.lanHost !== config.host) {
+      this.targets.push({key:'lan', host:config.lanHost});
+    }
+  }
+  async check(primaryError = this.primaryError) {
+    if (this.closed) return;
+    this.primaryError = primaryError;
+    clearTimeout(this.timer);
+    const pending = this.pending.catch(() => {}).then(() => this.refresh());
+    this.pending = pending;
+    try { await pending; }
+    finally {
+      if (!this.closed && this.pending === pending) {
+        this.nextCheckAt = new Date(Date.now() + this.interval).toISOString();
+        this.timer = setTimeout(() => this.check().catch(() => {}), this.interval).unref();
+      }
+    }
+  }
+  async refresh() {
+    if (this.closed) return;
+    const online = new Set(this.interfaces().map(row => row.address));
+    for (const {key, host, primary} of this.targets) {
+      const previous = this.bindings.get(key);
+      const unavailable = (primary && this.primaryError) || (!online.has(host) && '网卡地址暂不可用');
+      if (!unavailable && previous?.listening) continue;
+      delete this.published[key];
+      if (primary) delete this.published.primary;
+      if (previous) {
+        this.bindings.delete(key);
+        await closeServer(previous);
+      }
+      if (unavailable) { this.errors[key] = unavailable; continue; }
+      const server = this.gateway.createListener();
+      try {
+        await new Promise((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(this.config.port, host, () => { server.off('error', reject); resolve(); });
+        });
+        server.on('error', () => { if (this.bindings.get(key) === server) void closeServer(server); });
+        server.once('close', () => {
+          if (this.closed || this.bindings.get(key) !== server) return;
+          this.bindings.delete(key);
+          delete this.published[key];
+          if (primary) delete this.published.primary;
+          this.errors[key] = '监听已中断，正在重试';
+        });
+        this.bindings.set(key, server);
+        this.published[key] = `https://${host}:${this.config.port}`;
+        if (primary) this.published.primary = this.published[key];
+        delete this.errors[key];
+      } catch (error) {
+        this.errors[key] = error.code === 'EADDRINUSE' ? '远控端口被占用' : '无法监听远控地址';
+        await closeServer(server);
+      }
+    }
+  }
+  async close() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    await this.pending.catch(() => {});
+    await Promise.all([...this.bindings.values()].map(closeServer));
+    this.bindings.clear();
+    // The original server owns shared state and subscriptions. Only dispose
+    // them once all per-interface listeners have stopped.
+    await closeServer(this.gateway.server);
+  }
+}
+
 export class GatewayRuntime {
   constructor(root) { this.root = root; this.active = null; }
   async prepareIdentity() {
@@ -83,8 +170,7 @@ export class GatewayRuntime {
     this.identity = { ...identity, fingerprint: cert.fingerprint256.replaceAll(':', '').toLowerCase() };
     this.tls = { pfx: await readFile(pfx), passphrase: identity.password };
   }
-  async candidate(config) {
-    if (!addresses().some(row => row.address === config.host)) throw Error('远控 IP 尚未出现在本机网卡；请先连接组网或调整地址');
+  async candidate(config, primaryError) {
     const devicesPath = join(this.root, 'secrets', 'devices.local.json');
     const devices = await readJson(devicesPath, []);
     const binary = process.platform === 'darwin' ? await resolveDesktopBinary(config.codexBinary) : config.codexBinary;
@@ -94,34 +180,45 @@ export class GatewayRuntime {
       allowSelectedChats: config.allowSelectedChats,
       chatCreator: binary ? new ChatCreator(binary) : undefined
     });
-    const connectionAddresses={ primary:`https://${config.host}:${config.port}`, ...(config.lanHost ? {lan:`https://${config.lanHost}:${config.port}`} : {}) };
+    const connectionAddresses = {};
     const gateway = createGateway({ tls: this.tls, bridge, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, devices, saveDevices: value => atomicJson(devicesPath, value) });
-    const servers=[gateway.server];
+    const listeners = new GatewayListeners(config, gateway, connectionAddresses);
     gateway.server.on('controlAction', event => { void appendFile(join(this.root, 'actions.local.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 }).catch(() => {}); });
     try {
-      await new Promise((resolve, reject) => { gateway.server.once('error', reject); gateway.server.listen(config.port, config.host, resolve); });
-      if(config.lanHost && config.lanHost!==config.host){const lan=gateway.createListener();servers.push(lan);await new Promise((resolve,reject)=>{lan.once('error',reject);lan.listen(config.port,config.lanHost,resolve);});}
-    } catch { bridge.close(); for(const server of servers){server.closeAllConnections();server.close();} throw Error('无法监听远控地址，请检查端口占用和网卡状态'); }
+      await listeners.check(primaryError);
+      if (!listeners.bindings.size) throw Error('无法监听远控地址，请检查端口占用和网卡状态');
+    } catch (error) { bridge.close(); await listeners.close(); throw error; }
     void bridge.connect();
-    return { config, gateway, bridge, servers };
+    return { config, gateway, bridge, listeners };
   }
-  async start(config) {
+  async start(config, primaryError = null) {
+    if (!addresses().some(row => (!primaryError && row.address === config.host) ||
+        (config.mode !== 'existing' && row.address === config.lanHost))) {
+      throw Error('远控 IP 尚未出现在本机网卡，请先连接组网或调整地址');
+    }
     if (!this.identity) await this.prepareIdentity();
     const prior = this.active;
-    if (prior && JSON.stringify(prior.config) === JSON.stringify(config)) return this.status();
+    if (prior && JSON.stringify(prior.config) === JSON.stringify(config)) {
+      await prior.listeners.check(primaryError);
+      if (!prior.listeners.bindings.size) throw Error('无法监听远控地址，请检查端口占用和网卡状态');
+      return this.status();
+    }
     if (prior && prior.config.port === config.port) {
       await this.stop();
-      try { this.active = await this.candidate(config); }
-      catch (error) { this.active = await this.candidate(prior.config).catch(() => null); throw error; }
+      try { this.active = await this.candidate(config, primaryError); }
+      catch (error) { this.active = await this.candidate(prior.config, prior.listeners.primaryError).catch(() => null); throw error; }
     } else {
-      const next = await this.candidate(config); await this.stop(); this.active = next;
+      const next = await this.candidate(config, primaryError); await this.stop(); this.active = next;
     }
     return this.status();
   }
   status() {
     const active = this.active;
-    return { running: !!active, mode: active?.config.mode || null, address: active ? `https://${active.config.host}:${active.config.port}` : null,
-      lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
+    const listening = active?.listeners;
+    return { running: !!listening?.bindings.size, mode: active?.config.mode || null, address: listening?.published.primary || null,
+      lanAddress: listening?.published.lan || null, easytierAddress: listening?.published.easytier || null,
+      listenerErrors: { ...listening?.errors }, nextListenerCheckAt: listening?.nextCheckAt || null,
+      desktopConnected: active?.bridge.client?.initialized === true,
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
       chats: active?.bridge.snapshot().map(row => ({
         id: row.id, name: row.name, ready: row.ready, writable: row.writable,
@@ -131,12 +228,13 @@ export class GatewayRuntime {
   }
   pairing(rotate = false) {
     if (!this.active) throw Error('请先启动手机连接服务');
+    if (!this.active.listeners.published.primary) throw Error('所选配对地址当前未监听，请等待网卡恢复或重新选择地址');
     const gateway = this.active.gateway; if (rotate) gateway.rotatePairing();
     return { address: this.status().address, fingerprint: this.identity.fingerprint, code: gateway.pairingCode, expiresAt: new Date(gateway.pairingUntil).toISOString() };
   }
   async stop() {
     const active = this.active; if (!active) return;
     this.active = null; active.bridge.close();
-    await Promise.all(active.servers.map(server=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));}));
+    await active.listeners.close();
   }
 }
