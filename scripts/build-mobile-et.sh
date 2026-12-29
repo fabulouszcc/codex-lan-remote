@@ -50,6 +50,24 @@ args=()
 if [[ "${ET_RELEASE:-0}" == 1 ]]; then
     profile=release
     args+=(--release)
+    # file!() and C assert strings can retain builder paths even after strip.
+    # Remap the source, Cargo cache and generated code before compiling.
+    rustpaths=""
+    cpaths=""
+    for path in "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$CARGO_TARGET_DIR" "$ETROOT"; do
+        [[ "$path" != *[[:space:]]* ]] || { echo "Build release dependencies in paths without whitespace" >&2; exit 2; }
+        rustpaths+=" --remap-path-prefix=$path=/build"
+        cpaths+=" -ffile-prefix-map=$path=/build"
+    done
+    if [[ "$1" == harmonyos ]]; then
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS:-}$rustpaths"
+        export CFLAGS_aarch64_unknown_linux_ohos="$CFLAGS_aarch64_unknown_linux_ohos$cpaths"
+        export CXXFLAGS_aarch64_unknown_linux_ohos="${CXXFLAGS_aarch64_unknown_linux_ohos:-}$cpaths"
+    else
+        export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS$rustpaths"
+        export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="$CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS$rustpaths"
+        export TARGET_CFLAGS="${TARGET_CFLAGS:-}$cpaths" TARGET_CXXFLAGS="${TARGET_CXXFLAGS:-}$cpaths"
+    fi
 fi
 nice -n 12 cargo build --locked -p easytier-ios --target "$target" ${args[@]+"${args[@]}"}
 mkdir -p "$dest"

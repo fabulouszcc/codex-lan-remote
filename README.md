@@ -4,21 +4,23 @@
 
 电脑继续跑，手机接着聊。在手机上跟进 Codex 任务、补充指令、回答追问。一个 App 可以配对多台 Windows 和 Mac，每台电脑单独保存局域网和 EasyTier 设置。
 
-**0.7.0** 的 Android 内置 EasyTier 不再占用系统 VPN。Mac 可随 Codex 插件加载恢复连接，手机可查看桌面下一轮推荐。新增 [iOS 和鸿蒙开发预览](#mobile-preview)。
+**0.7.0** 的 Android 内置 EasyTier 不再占用系统 VPN。Mac 可随 Codex 插件加载恢复连接，手机可查看桌面下一轮推荐。[iOS 和鸿蒙预览版](#mobile-preview) 提供未签名真机包和自签教程。
 
 ## 下载 0.7.0
 
-手机安装 APK，电脑按系统选择一个 ZIP。要连接多台电脑，请在每台电脑上安装对应的电脑端。
+Android 手机安装 APK。iPhone 和原生鸿蒙手机请先看下方自签教程。电脑按系统选择一个 ZIP。要连接多台电脑，请在每台电脑上安装对应的电脑端。
 
 | 平台 | 安装包 | 使用说明 |
 | --- | --- | --- |
 | Android 9+ · ARM64 | [下载 APK](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0.apk) | 直接覆盖安装同签名旧版，保留配对和组网设置 |
+| iPhone · iOS 18+ | [未签名 IPA](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-ios-arm64-unsigned.ipa) | 开发预览 · [iOS 自签安装](#ios-sign) |
+| HarmonyOS NEXT 5.0+ · ARM64 | [未签名 HAP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-harmonyos-arm64-unsigned.hap) | 开发预览 · [鸿蒙自签安装](#harmony-sign) |
 | Windows x64 | [下载 Windows ZIP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-desktop-0.7.0.zip) | [Windows 安装指南](docs/电脑端插件使用指南.md) |
 | macOS · 已测试 Apple Silicon | [下载 Mac ZIP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-desktop-0.7.0-macos.zip) | [Mac 启动与配对](docs/macOS电脑端使用指南.md) |
 
 [更新说明与 SHA-256 校验值](https://github.com/fabulouszcc/codex-lan-remote/releases/tag/v0.7.0) · [让 Codex 帮你配置 EasyTier](#et-setup) · [历史版本](https://github.com/fabulouszcc/codex-lan-remote/releases)
 
-**从旧版升级**　先用同签名 APK 覆盖安装并重新打开 App，再更新每台电脑的插件。不要卸载旧版或清除数据。已有配对、证书和组网设置可继续使用。若内置 EasyTier 曾手动暂停，请在「设置 → EasyTier 组网」点连接。旧手机发出的插话缺少目标任务编号，新网关会提示升级。
+**从 Android 旧版升级**　先用同签名 APK 覆盖安装并重新打开 App，再更新每台电脑的插件。不要卸载旧版或清除数据。已有配对、证书和组网设置可继续使用。若内置 EasyTier 曾手动暂停，请在「设置 → EasyTier 组网」点连接。旧手机发出的插话缺少目标任务编号，新网关会提示升级。
 
 **新版 Codex 兼容性**　[新版桌面兼容模式](docs/新版桌面会话兼容.md)定时刷新当前会话，按桌面能力开放发送、插话、下一轮模型选择和异步答题。可以查看电脑队列。停止、审批、移除队列消息和部分专用选择器仍需在电脑上操作。若只能读取历史，请先检查桌面连接是否就绪。
 
@@ -34,16 +36,38 @@
 
 <a name="mobile-preview"></a>
 
-## iOS 和鸿蒙开发预览
+## iOS 和鸿蒙自签安装
 
-本版提供源码和构建说明，尚未提供可直接安装的 IPA、签名 HAP 或公开测试邀请。两端沿用 Android 的模型选择浮窗和思考强度滑条，支持多电脑切换、图文消息、工具详情、答题卡和按桌面能力开放的任务操作。内置 EasyTier 需单独编译 ARM64 核心。
+两个 **ARM64 真机预览包** 都已内置 EasyTier，下载后先核对 [Release 中的 SHA-256](https://github.com/fabulouszcc/codex-lan-remote/releases/tag/v0.7.0)，再用自己的账号在本地签名。请勿上传私钥、密码、验证码或包含设备信息的描述文件。
 
-| 客户端 | 自己的手机如何安装 | 邀请其他人测试的渠道 |
-| --- | --- | --- |
-| [iOS 18+](ios/README.md) | 在 Mac 的 Xcode 登录 Apple 账户，为主 App 和实时活动扩展选择同一团队。连接 iPhone，开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device/)，选中真机运行。[免费个人团队](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)的描述文件 7 天后到期，需要重新签装 | [TestFlight](https://developer.apple.com/cn/testflight/) |
-| [HarmonyOS NEXT 5.0+](harmonyos/README.md) | 在 DevEco Studio 登录华为开发者账号，手机开启开发者模式和 USB 调试，连接真机并配置[调试签名](https://developer.huawei.com/consumer/cn/doc/app/agc-help-debug-overview-0000001955332054)，选择设备运行 | [华为 AppTest](https://developer.huawei.com/consumer/cn/doc/App/agc-help-apptest-invite-testuser-0000002258071224/) |
+<a name="ios-sign"></a>
 
-已在 iPhone 17 Pro 和 Mate 70 模拟器上分别使用独立测试网关验证配对、聊天、模型选择、推荐和应用内组网。真机扫码、真实桌面会话和后台提醒仍待验证。
+### iPhone · iOS 18 及以上
+
+1. 在 Mac 或 Windows 下载 [未签名 IPA](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-ios-arm64-unsigned.ipa)，保留原文件。下面以第三方工具 [Sideloadly](https://sideloadly.io/) 为例。若不愿在第三方工具中登录 Apple 账户，可在 Mac 上[用 Xcode 直接编译安装](ios/README.md#device-sign)。
+2. 用 USB 连接并解锁 iPhone，在手机上确认信任自己的电脑。在工具中选中这台 iPhone，把 IPA 拖入窗口，选择 **Apple ID Sideload**。
+3. 保留应用扩展，勿选移除 PlugIns 或 Extensions。点击 **Start**，按提示完成本人 Apple 账户认证。主 App 和实时活动扩展都需要签名，移除扩展会失去锁屏实时活动和灵动岛。
+4. 按系统提示在「设置 → 隐私与安全性 → [开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device/)」开启并重启。若提示开发者未受信任，在「设置 → 通用 → VPN 与设备管理」中只信任自己的开发者身份。
+5. 打开 **Codex LAN**，允许本地网络访问，扫描电脑上的配对码。用[免费个人团队](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)签名时，描述文件 7 天后到期。续签时使用同一账户、团队及 App ID，优先覆盖安装。
+
+**只安装描述文件可以吗？** iOS 要求[原生应用有有效签名](https://support.apple.com/zh-cn/guide/security/sec7c917bf14/web)。`.mobileconfig` 可以用 [Web Clip](https://support.apple.com/zh-cn/guide/deployment/depbc7c7808/web) 添加网页入口，`.mobileprovision` 用于声明[签名授权范围](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)。两种文件都不能单独安装这个未签名 IPA。
+
+<a name="harmony-sign"></a>
+
+### 鸿蒙 · HarmonyOS NEXT 5.0 及以上
+
+1. 下载 [未签名 HAP](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-harmonyos-arm64-unsigned.hap)。此包为 ARM64 调试构建，包名 `dev.codexlan.remote`。安装 DevEco Studio 和 HarmonyOS SDK，手机开启开发者模式和 USB 调试，用数据线连接电脑并确认授权。
+2. 用自己的华为开发者账号[登记调试设备](https://developer.huawei.com/consumer/cn/doc/App/agc-help-add-device-0000001946142249/)，准备密钥库 `.p12`、调试证书 `.cer` 和匹配包名、证书及该手机的[调试 Profile](https://developer.huawei.com/consumer/cn/doc/app/agc-help-add-debugprofile-0000001914423102/)（`.p7b`）。如果无法为此包名申请 Profile，请改用[源码自动签名](harmonyos/README.md#device-sign)，在工程中换成自己可用的包名再编译。
+3. 将这三个文件和 HAP 放入同一个本地私有目录，按下方命令签名。使用 DevEco Studio 自带的 Java，在 SDK 的 `openharmony/toolchains` 下找到 `lib/hap-sign-tool.jar` 和 `hdc`。[查看 macOS、Windows 路径示例](harmonyos/README.md#sign-tools)。
+4. 在上述私有目录打开终端，将 JAR 路径、`你的密钥别名` 和示例文件名换成实际值。在交互提示中先后输入密钥库密码和私钥密码，勿将密码写入命令。
+
+```sh
+java -jar "/path/to/hap-sign-tool.jar" sign-app -mode localSign -keyAlias "你的密钥别名" -signAlg SHA256withECDSA -appCertFile debug.cer -profileFile debug.p7b -keystoreFile debug.p12 -inFile codex-lan-0.7.0-harmonyos-arm64-unsigned.hap -outFile codex-lan-signed.hap -compatibleVersion 12 -pwdInputMode 1
+```
+
+签名成功后，运行 `hdc list targets`。确认只列出了要安装的手机，再运行 `hdc install -r codex-lan-signed.hap`。升级时沿用原签名，遇到签名不匹配请先核对证书，卸载会丢失本机数据。[华为签名命令参考](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ide-command-line-building-app/) · [hdc 使用说明](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/hdc/)
+
+两端的模型浮窗、思考强度滑条、聊天和组网功能已在模拟器使用独立测试网关验证。本版尚未在实体 iPhone 或鸿蒙手机上完成签名安装与真实桌面联调。目前没有公开的 TestFlight 或 AppTest 邀请。
 
 ## Android 功能介绍
 
@@ -72,7 +96,7 @@
 
 离线语音模型按需下载，不包含在 APK 中；下载页面提供进度、取消和失败重试，设置中可查看模型状态。语音输入仅在应用前台使用麦克风。
 
-## 使用条件
+## Android 使用条件
 
 | 设备 | 要求 |
 | --- | --- |
@@ -82,7 +106,7 @@
 
 远控聊天时，请保持电脑开机、Codex 桌面端运行。新版电脑端首次配置默认选择「全部聊天」。配对后，手机可直接浏览、选择和新建这台电脑上的聊天，无需逐条填写会话 ID。升级会保留原来指定的会话列表，可在电脑端「高级设置 → 聊天范围」中切换到「全部聊天」。连接仍需设备配对和 TLS 证书校验。
 
-## 安装与连接
+## 电脑安装与 Android 连接
 
 ### 1. 安装电脑插件
 

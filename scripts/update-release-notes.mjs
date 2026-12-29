@@ -17,9 +17,14 @@ const packages = [
   `codex-lan-${version === '0.3.0' ? '0.2.4' : version}${suffix}.apk`,
   `codex-lan-desktop-${version}${suffix}.zip`
 ];
-const mac = `codex-lan-desktop-${version}${suffix}-macos.zip`;
 const introduction = (await readFile(`docs/release-${version}.md`, 'utf8')).split('\n## SHA-256')[0].trimEnd();
-if (introduction.includes(mac) || release.assets.some(asset => asset.name === mac)) packages.push(mac);
+for (const name of [
+  `codex-lan-desktop-${version}${suffix}-macos.zip`,
+  `codex-lan-${version}${suffix}-ios-arm64-unsigned.ipa`,
+  `codex-lan-${version}${suffix}-harmonyos-arm64-unsigned.hap`
+]) {
+  if (introduction.includes(name) || release.assets.some(asset => asset.name === name)) packages.push(name);
+}
 for (const name of packages) {
   const asset = release.assets.find(row => row.name === name);
   if (!asset) throw Error(`Missing installation package: ${name}`);

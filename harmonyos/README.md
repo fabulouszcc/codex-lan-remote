@@ -4,6 +4,47 @@
 
 已在 Apple 芯片 Mac 上用 DevEco Studio 26.0.1.470 和 HarmonyOS SDK 26.0.1 构建调试 HAP，并在 Mate 70 模拟器（HarmonyOS 7.0.0.131）安装运行。通过反向端口连接本机测试网关，验证了粘贴配对、RCP HTTPS 请求、只读历史、聊天切换、推荐滑动与填入、模拟发送和回执。重启后仍能从 Asset 恢复配对并重新读取聊天。已另用隔离的内置 ET 节点测试答题和收卡、审批、图片预览、工具展开、排队撤回、任务停止、新建聊天以及两台电脑独立切换。相机、真机局域网、真实桌面会话和正式签名仍需单独验证。
 
+**已有 HAP**　[下载 0.7.0 未签名真机包](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-harmonyos-arm64-unsigned.hap)，按[自签安装教程](../README.md#harmony-sign)操作。该包为 ARM64 调试构建，已内置 EasyTier。
+
+<a name="device-sign"></a>
+
+## 通过 DevEco Studio 自动签名
+
+没有与 `dev.codexlan.remote` 匹配的调试 Profile 时，请从源码编译。DevEco Studio 的自动签名操作针对打开的工程，不能直接为下载的 HAP 更换包名。
+
+1. [下载源码](https://github.com/fabulouszcc/codex-lan-remote/archive/refs/tags/v0.7.0.zip)，解压到英文路径，用 DevEco Studio 打开 `harmonyos` 目录。需要应用内组网时，先按下方[构建说明](#在-mac-上构建和运行-hap)准备 ARM64 原生库。
+2. 在 [AppScope/app.json5](AppScope/app.json5) 中将 `app.bundleName` 改为自己可用的唯一包名。后续更新沿用同一包名和签名。
+3. 手机开启开发者模式和 USB 调试，连接电脑并授权。进入 **File → Project Structure → Project → Signing Configs**，登录自己的华为开发者账号，勾选 **Automatically generate signature**，选中真机并应用设置。
+4. 选择 **entry** 模块和自己的手机，点击 Run。升级时先在运行配置中确认保留应用数据，避免卸载旧包。签名材料和生成的本机配置请勿提交到仓库。
+
+<a name="sign-tools"></a>
+
+## 给下载好的 HAP 签名
+
+按照[华为签名指南](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ide-command-line-building-app/)创建密钥库与证书申请文件，在开发者中心申请调试证书、登记手机 UDID，再下载使用该证书、设备和包名的[调试 Profile](https://developer.huawei.com/consumer/cn/doc/app/agc-help-add-debugprofile-0000001914423102/)。证书必须和本地密钥库中的私钥匹配。
+
+下列命令只在当前终端中设置工具路径。按实际安装位置修改第一行，再将输出的 JAR 文件路径代入[主教程的签名命令](../README.md#harmony-sign)。请使用支持 `-pwdInputMode 1` 的新版签名工具，在终端提示时输入密码。
+
+**macOS**
+
+```sh
+studio="/Applications/DevEco-Studio.app/Contents"
+tools="$studio/sdk/default/openharmony/toolchains"
+export PATH="$studio/jbr/Contents/Home/bin:$tools:$PATH"
+ls "$tools/lib/hap-sign-tool.jar"
+```
+
+**Windows PowerShell**
+
+```powershell
+$studio = "C:\Program Files\Huawei\DevEco Studio"
+$tools = Join-Path $studio "sdk\default\openharmony\toolchains"
+$env:Path = "$studio\jbr\bin;$tools;$env:Path"
+Get-Item (Join-Path $tools "lib\hap-sign-tool.jar")
+```
+
+如果 SDK 单独安装，请在 DevEco Studio 的 SDK 设置中找到实际路径。签名阶段提示 Profile 不符时，依次核对包名、调试证书、密钥别名和手机 UDID。安装时若提示签名不一致，请先确认旧版使用的签名。
+
 ## 打开工程
 
 1. 在 DevEco Studio 打开本目录，等待 Hvigor 同步。项目最低兼容 API 12。构建入口为 [hvigorfile.ts](hvigorfile.ts) 和 [entry/hvigorfile.ts](entry/hvigorfile.ts)。Hvigor 拒绝含中文的项目路径，Mac 上可用下方构建脚本。
