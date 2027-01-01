@@ -117,10 +117,12 @@ struct Chat: Decodable, Identifiable, Hashable {
     let ready: Bool?
 }
 
-struct TranscriptItem: Decodable {
+struct TranscriptItem: Decodable, Equatable {
     let type: String
     let text: String?
     let title: String?
+    var id, phase, delivery: String?
+    var completedAtMs: Double?
     var files: [FileRef]?
     var quotes: [String]?
     var toolType, status, input, output, desktopLabel, desktopIcon, action, actionLabel, agentName, activityLabel: String?
@@ -128,7 +130,7 @@ struct TranscriptItem: Decodable {
     var truncated: Bool?
 }
 
-struct Turn: Decodable, Identifiable {
+struct Turn: Decodable, Identifiable, Equatable {
     let id: String
     let status: String
     let timeline: [TranscriptItem]?
@@ -146,15 +148,15 @@ struct Turn: Decodable, Identifiable {
     }
 }
 
-struct Conversation: Decodable {
-    struct Prompt: Decodable { let turnId: String; let text: String }
-    struct Activity: Decodable {
+struct Conversation: Decodable, Equatable {
+    struct Prompt: Decodable, Equatable { let turnId: String; let text: String }
+    struct Activity: Decodable, Equatable {
         let label, summary: String?
         let persistent: Bool?
         let startedAtMs: Double?
     }
-    struct Alert: Decodable { let title, message: String? }
-    struct Queued: Decodable, Identifiable { let id, text: String; let removable: Bool? }
+    struct Alert: Decodable, Equatable { let title, message: String? }
+    struct Queued: Decodable, Identifiable, Equatable { let id, text: String; let removable: Bool? }
     let id: String
     let metadataOnly: Bool?
     let historyReady: Bool
@@ -163,7 +165,8 @@ struct Conversation: Decodable {
     let capabilities: [String: Bool]
     let activeTurnId: String
     let connectionMode: String
-    let turns: [Turn]
+    fileprivate(set) var turns: [Turn]
+    fileprivate let turnOrder: [String]?
     let model, reasoningEffort, serviceTier: String?
     let promptSuggestion: Prompt?
     let activity: Activity?
@@ -196,11 +199,67 @@ struct Snapshot: Decodable {
     let desktopConnected: Bool
     let version: Int
     let threads: [Conversation]
+    let sync: String?
+    let baseVersion: Int?
 
     func selected(_ id: String) throws -> Conversation {
-        guard let result = threads.first(where: { $0.id == id && $0.metadataOnly == false })
+        guard sync == nil || sync == "full" else { throw LANError.unsupported }
+        return try selectedRow(id)
+    }
+
+    fileprivate func selectedRow(_ id: String) throws -> Conversation {
+        guard let row = threads.first(where: { $0.id == id && $0.metadataOnly == false })
         else { throw LANError.mismatched }
-        return result
+        return row
+    }
+}
+
+// This baseline belongs to a single foreground subscription. Only unchanged
+// turns can be reused. All permissions, requests and runtime flags are fresh.
+struct ChatUpdate {
+    struct MissingBaseline: Error {}
+    let scope: Scope
+    let version: Int
+    let connected: Bool
+    let incremental: Bool
+    let thread: Conversation
+
+    init(_ state: Snapshot, scope: Scope, after previous: ChatUpdate? = nil) throws {
+        self.scope = scope
+        version = state.version
+        connected = state.desktopConnected
+        // A full resync (including a missing delta baseline) is history.
+        incremental = state.sync == "delta" || (state.sync == nil && previous?.scope == scope)
+        guard state.sync == "delta" else {
+            thread = try state.selected(scope.thread)
+            if let order = thread.turnOrder,
+               order != thread.turns.map(\.id) || Set(order).count != order.count || order.contains("") {
+                throw LANError.mismatched
+            }
+            return
+        }
+        var row = try state.selectedRow(scope.thread)
+        guard let previous, previous.scope == scope, state.baseVersion == previous.version,
+              let order = row.turnOrder else { throw MissingBaseline() }
+        if row.turns.isEmpty, order == previous.thread.turnOrder {
+            row.turns = previous.thread.turns
+        } else {
+            let ids = Set(order)
+            guard ids.count == order.count, !ids.contains("") else { throw MissingBaseline() }
+            var turns = [String: Turn]()
+            for turn in row.turns {
+                guard ids.contains(turn.id), turns.updateValue(turn, forKey: turn.id) == nil
+                else { throw MissingBaseline() }
+            }
+            for old in previous.thread.turns where turns[old.id] == nil {
+                turns[old.id] = old
+            }
+            row.turns = try order.map { id in
+                guard let turn = turns[id] else { throw MissingBaseline() }
+                return turn
+            }
+        }
+        thread = row
     }
 }
 

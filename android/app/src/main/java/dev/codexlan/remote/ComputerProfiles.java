@@ -216,6 +216,19 @@ final class ComputerProfiles {
         return true;
     }
 
+    // A smart probe may already have committed before the editor opened but
+    // before its broadcast arrived. A pinned manual verification still wins,
+    // provided that the paired session and the preference are unchanged.
+    boolean acceptVerifiedRoute(String id, String token, String expectedAddress, boolean wasAutomatic,
+                                String address, String mode, boolean automatic) throws Exception {
+        JSONObject row = active();
+        if (row == null || !id.equals(row.optString("fingerprint")) || !token.equals(row.optString("token"))
+                || wasAutomatic != row.optBoolean("autoRoute")) return false;
+        String current = row.optString("address");
+        if (!current.equals(expectedAddress) && !(wasAutomatic && !automatic)) return false;
+        return changeAddress(id, current, address, mode, automatic);
+    }
+
     // A background probe must not revert a manual selection, even if the
     // user kept exactly the same destination but disabled automatic switching.
     boolean acceptProbe(JSONObject previous, String address, String mode) throws Exception {

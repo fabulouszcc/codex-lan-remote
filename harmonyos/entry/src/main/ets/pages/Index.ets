@@ -1,5 +1,7 @@
 import { buffer, util } from '@kit.ArkTS'
 import { common } from '@kit.AbilityKit'
+import { accessibility } from '@kit.AccessibilityKit'
+import { deviceInfo } from '@kit.BasicServicesKit'
 import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { image } from '@kit.ImageKit'
 import { TaskReminder } from '../gateway/TaskReminder'
@@ -11,8 +13,8 @@ import { modelLabel, effortLabel, menuLeft, menuWidth } from '../gateway/ModelPr
 import { ConversationRail, Anchor } from './ConversationRail'
 import { ActivityClock } from './ActivityClock'
 import { scanBarcode } from '@kit.ScanKit'
-import { Gateway, Profile, Thread, Turn, ThreadName, Line, Operation, invitation, selected,
-  recommendation, operationFor, lines, Usage, Limit, Model, ModelChoice, Command, Approval,
+import { Gateway, Profile, Thread, ChatWindow, ThreadName, DisplayRow, TimelineRows, revealTurn, Operation, invitation,
+  recommendation, operationFor, Usage, Limit, Model, ModelChoice, Command, Approval,
   Queued, Form, Skill, FileRef, Upload, canCommand } from '../gateway/Protocol'
 import { HarmonyTransport } from '../gateway/HarmonyTransport'
 import et from 'libcodexet.so'
@@ -65,7 +67,9 @@ struct Index {
   @State private chat: string = ''
   @State private title: string = ''
   @State private thread: Thread | undefined = undefined
-  @State private messages: Line[] = []
+  @State private messages: DisplayRow[] = []
+  private timelineRows: TimelineRows = new TimelineRows()
+  private scrollTimer: number = -1
   @State private draft: string = ''
   @State private suggestion: string = ''
   @State private canCreate: boolean = false
@@ -114,6 +118,7 @@ struct Index {
   private api: Gateway = new Gateway(this.transport)
   private epoch: number = 0
   private timer: number = -1
+  private receiptTimer: number = -1
   private scroller: Scroller = new Scroller()
 
   private dark(): boolean { return this.mode === ColorMode.DARK }
@@ -136,6 +141,9 @@ struct Index {
     if (this.sheet === 'model') this.closeSheet()
     this.epoch++
     clearTimeout(this.timer)
+    clearTimeout(this.receiptTimer)
+    clearTimeout(this.scrollTimer)
+    this.timelineRows.clear()
     this.reminders.end()
     this.transport.close()
     this.thread = undefined
@@ -400,50 +408,70 @@ struct Index {
     }
   }
 
-  private renderThread(t: Thread): void {
-    const rows: Line[] = []
-    t.turns.forEach((turn: Turn) => lines(turn).forEach((line: Line) => { rows.push(line) }))
-    const anchors: Anchor[] = []
-    rows.forEach((r: Line, i: number) => {
-      if (r.user) anchors.push({index: i, text: r.text.slice(0, 300) || r.files?.[0]?.name || '图片', response: ''})
-      else if (anchors.length && !r.tools && r.text) anchors[anchors.length - 1].response = r.text.slice(0, 300)
-    })
-    this.anchors = anchors
-    const countChanged = this.messages.length !== rows.length ||
-      this.messages[this.messages.length - 1]?.text !== rows[rows.length - 1]?.text
-    this.messages = rows
+  private followBottom(): void {
+    if (!this.following || !this.foreground) return
+    const session = this.epoch
+    clearTimeout(this.scrollTimer)
+    this.scrollTimer = setTimeout(() => {
+      if (session === this.epoch && this.following && this.foreground) this.scroller.scrollEdge(Edge.Bottom)
+    }, 16)
+  }
+
+  private reduceMotion(): boolean {
+    try {
+      return (deviceInfo.sdkApiVersion >= 23 && accessibility.isAnimationReduceEnabledSync()) ||
+        accessibility.isOpenTouchGuideSync()
+    } catch { return false }
+  }
+
+  private renderThread(t: Thread, incremental: boolean = false): void {
+    const candidate = revealTurn(this.thread, t, incremental && this.foreground && this.following)
+    const rows = this.timelineRows.update(t.turns, candidate && !this.reduceMotion() ? candidate : '')
+    if (rows) {
+      const anchors: Anchor[] = []
+      rows.forEach((row: DisplayRow, i: number) => {
+        const r = row.line
+        if (r.user) anchors.push({index: i, text: r.text.slice(0, 300) || r.files?.[0]?.name || '图片', response: ''})
+        else if (anchors.length && !r.tools && r.text) anchors[anchors.length - 1].response = r.text.slice(0, 300)
+      })
+      this.anchors = anchors
+      const tailChanged = this.messages.length !== rows.length ||
+        this.messages[this.messages.length - 1]?.key !== rows[rows.length - 1]?.key
+      this.messages = rows
+      if (tailChanged && rows.length > 0) this.followBottom()
+    }
     this.thread = t
     if (t.ready && !t.metadataOnly && t.modelSelectionMode !== 'nextTurn' && this.next) {
       this.nextChoices.delete(this.draftKey())
       this.next = undefined
     }
     this.refreshHint()
-    if (this.following && countChanged && rows.length > 0) {
-      const session = this.epoch
-      setTimeout(() => {
-        if (session === this.epoch) this.scroller.scrollEdge(Edge.Bottom)
-      }, 100)
-    }
   }
 
-  private async connect(): Promise<void> {
+  private async connect(retryMs: number = 750): Promise<void> {
     this.stop()
     if (!this.foreground || this.page !== 'chat') return
     const session = this.epoch
     const p = this.profiles[this.current]
     const id = this.chat
+    const window = new ChatWindow(id)
+    let historyAllowed = true
     this.notice = '正在同步…'
     try {
       await this.api.select(p, id)
       if (session !== this.epoch) return
-      let version = -1
       let triedHistory = false
       while (session === this.epoch) {
-        const state = await this.api.state(p, version)
+        const state = await this.api.state(p, window.version, this.foreground)
         if (session !== this.epoch) return
-        const t = selected(state, id)
-        if (!t) throw Error('需要重新选择')
-        version = state.version
+        const t = window.apply(state)
+        if (!t) {
+          this.thread = undefined
+          this.refreshHint()
+          continue
+        }
+        clearTimeout(this.receiptTimer)
+        retryMs = 750
         if (!this.foreground) {
           const completed = this.reminders.finished(t)
           if (completed || !t.ready) {
@@ -453,35 +481,43 @@ struct Index {
           }
           continue
         }
-        if (t.ready || t.turns.length > 0) this.renderThread(t)
+        if (t.ready || t.turns.length > 0) {
+          historyAllowed = false
+          this.renderThread(t, state.sync === 'delta')
+        }
         if (t.ready) {
           this.notice = !t.writable ? '实时 · 只读' : t.activeTurnId ?
             t.activity?.label || '正在运行' : '实时 · 已连接'
         } else {
           this.thread = undefined
           this.refreshHint()
-          if (!triedHistory && !t.turns.length) {
+          if (historyAllowed && !triedHistory) {
             triedHistory = true
-            const saved = await this.api.history(p, id)
-            if (session !== this.epoch) return
-            this.renderThread(saved)
+            // A slow archive must neither delay a live update nor replace one.
+            this.api.history(p, id).then((saved: Thread) => {
+              if (session !== this.epoch || !historyAllowed || !this.foreground) return
+              this.renderThread(saved)
+              if (this.messages.length) this.notice = '仅可查看历史 · 等待桌面'
+            }).catch(() => {})
           }
           this.notice = this.messages.length ? '仅可查看历史 · 等待桌面' : '等待桌面连接'
         }
       }
     } catch {
       if (session !== this.epoch) return
+      clearTimeout(this.receiptTimer)
+      historyAllowed = false
       this.thread = undefined
       this.refreshHint()
       if (!this.foreground) { this.stop(); return }
       this.notice = '连接中断 · 暂停发送，正在重试'
       this.timer = setTimeout(() => {
-        if (session === this.epoch) this.connect()
-      }, 6000)
+        if (session === this.epoch) this.connect(Math.min(6000, retryMs * 2))
+      }, retryMs)
     }
   }
 
-  private async settle(p: Profile, result: string): Promise<void> {
+  private async settle(p: Profile, result: string, submitted?: Thread): Promise<void> {
     if (result !== 'accepted' && result !== 'failed' && result !== 'forget') {
       this.delivery = result === 'pending' ? '电脑正在接收' : '结果未知，请核对原聊天'
       return
@@ -507,6 +543,7 @@ struct Index {
         this.uploads = []
         this.skill = undefined
         if (sent.op === 'start') this.next = undefined
+        if (this.foreground && !this.following) this.scroller.scrollEdge(Edge.Bottom)
         this.following = true
       }
     }
@@ -515,7 +552,18 @@ struct Index {
       // The desktop pushes a new snapshot when a legacy model change applies.
       // Keep the anchored controls mounted while waiting for that snapshot.
       if (result === 'accepted') this.delivery = ''
-    } else if (pending.op !== 'new-thread' && this.page === 'chat') this.connect()
+    } else if (pending.op !== 'new-thread' && pending.threadId === this.chat && this.page === 'chat' && this.foreground) {
+      if (!this.thread?.ready) this.connect()
+      else if (result === 'accepted' && submitted === this.thread) {
+        // Keep the pending long poll and image downloads. Hide old controls
+        // until the next live state; older gateways may not wake a waiter.
+        const session = this.epoch
+        this.thread = undefined
+        this.receiptTimer = setTimeout(() => {
+          if (session === this.epoch && this.foreground && !this.thread) this.connect()
+        }, 1500)
+      }
+    }
   }
 
   private async submit(command: Command): Promise<boolean> {
@@ -538,8 +586,9 @@ struct Index {
         return false
       }
       if (['start', 'steer', 'queue'].includes(command.op)) this.submitting.set(op.id, command)
-      const status = await this.api.command(p, this.thread, command)
-      await this.settle(p, status)
+      const submitted = this.thread
+      const status = await this.api.command(p, submitted, command)
+      await this.settle(p, status, submitted)
       return status === 'accepted'
     } catch {
       if (!this.hasPending) p.pending = undefined
@@ -1532,12 +1581,15 @@ struct Index {
   private timeline() {
     Stack({alignContent: Alignment.End}) {
       List({scroller: this.scroller}) {
-        ForEach(this.messages, (row: Line) => {
+        ForEach(this.messages, (row: DisplayRow) => {
           ListItem() {
-            Message({ row: row, dark: this.dark(), load: (file: FileRef) => this.readFile(file),
-              show: (file: FileRef) => { this.viewFile(file) } })
+            Message({ row: row.line, dark: this.dark(), load: (file: FileRef) => this.readFile(file),
+              show: (file: FileRef) => { this.viewFile(file) }, start: row.start,
+              latest: row.start ? this.messages[this.messages.length - 1]?.line.text || '' : '',
+              active: !!row.start && this.foreground && this.following && !!this.thread?.ready,
+              onGrow: () => this.followBottom() })
           }
-        })
+        }, (row: DisplayRow) => row.key)
         if (this.thread?.activity?.summary) {
           ListItem() {
             Text(this.thread.activity.summary).fontColor(this.muted()).fontSize(14).lineHeight(21).padding({top: 6})

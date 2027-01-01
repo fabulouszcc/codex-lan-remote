@@ -70,7 +70,7 @@ struct Skill: Decodable, Identifiable {
     let description: String?
 }
 
-struct FileRef: Decodable, Identifiable {
+struct FileRef: Decodable, Identifiable, Equatable {
     let id, name, kind: String
     let path, label, diff: String?
 }
@@ -102,7 +102,7 @@ enum RequestID: Decodable, Hashable {
     }
 }
 
-struct QuestionRequest: Decodable, Identifiable {
+struct QuestionRequest: Decodable, Identifiable, Equatable {
     struct Field: Decodable, Identifiable, Hashable {
         struct Option: Decodable, Hashable { let label: String; let description: String? }
         let id, title: String
@@ -162,8 +162,8 @@ struct QuestionDraft {
     }
 }
 
-struct Approval: Decodable, Identifiable {
-    struct Change: Decodable { let path, diff: String? }
+struct Approval: Decodable, Identifiable, Equatable {
+    struct Change: Decodable, Equatable { let path, diff: String? }
     let id: RequestID
     let turnId, kind: String
     let decisions: [String]

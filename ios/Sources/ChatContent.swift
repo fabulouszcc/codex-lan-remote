@@ -24,91 +24,32 @@ struct CodePanel: View {
     }
 }
 
-private enum MarkdownBlock {
-    case paragraph(String), title(Int, String), quote(String), code(String, String), rule
-    case table([[String]])
-
-    static func parse(_ value: String) -> [Self] {
-        let lines = value.components(separatedBy: "\n")
-        var blocks: [Self] = []
-        var paragraph = [String]()
-        func flush() {
-            if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))) }
-            paragraph.removeAll()
-        }
-        func cells(_ line: String) -> [String] {
-            var parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if parts.hasPrefix("|") { parts.removeFirst() }
-            if parts.hasSuffix("|") { parts.removeLast() }
-            return parts.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        }
-
-        var index = 0
-        while index < lines.count {
-            let line = lines[index]
-            index += 1
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                flush()
-                let fence = String(trimmed.prefix(3))
-                let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var code = [String]()
-                while index < lines.count {
-                    let inner = lines[index]
-                    index += 1
-                    if inner.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(fence) { break }
-                    code.append(inner)
-                }
-                blocks.append(.code(language, code.joined(separator: "\n")))
-            } else if trimmed.isEmpty { flush() }
-            else if ["---", "***", "___"].contains(trimmed) { flush(); blocks.append(.rule) }
-            else if let heading = trimmed.wholeMatch(of: #/(#{1,6})\s+(.+)/#) {
-                flush()
-                blocks.append(.title(heading.1.count, String(heading.2)))
-            } else if trimmed.hasPrefix("> ") {
-                flush()
-                blocks.append(.quote(String(trimmed.dropFirst(2))))
-            } else if line.contains("|"), index < lines.count, lines[index].contains("|"),
-                      cells(lines[index]).allSatisfy({ $0.wholeMatch(of: #/:?-{2,}:?/#) != nil }) {
-                flush()
-                index += 1
-                var rows = [cells(line)]
-                while index < lines.count, lines[index].contains("|") {
-                    rows.append(cells(lines[index]))
-                    index += 1
-                }
-                blocks.append(.table(rows))
-            } else if let bullet = line.wholeMatch(of: #/(\s*)[-*+]\s+(.+)/#) {
-                paragraph.append(String(bullet.1) + "•  " + String(bullet.2))
-            } else { paragraph.append(line) }
-        }
-        flush()
-        return blocks
-    }
-}
-
 struct RichText: View {
     let text: String
+    let reveal: ReplyReveal?
     @State private var url: URL?
+    @State private var frame: TimeInterval = 0
 
-    private func inline(_ source: String) -> Text {
-        let value = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-        return Text(value ?? AttributedString(source))
+    private func inline(_ source: String, _ index: Int, at now: TimeInterval, color: Color = LANStyle.foreground) -> Text {
+        Text(reveal?.rendered(block: index, at: now, color: color) ?? MarkdownBlock.inline(source))
     }
 
     var body: some View {
+        let blocks = reveal?.blocks ?? MarkdownBlock.parse(text)
+        let now = reveal == nil ? 0 : max(frame, ProcessInfo.processInfo.systemUptime)
+        let limit = reveal?.visibleBlocks(at: now) ?? blocks.count
         VStack(alignment: .leading, spacing: 11) {
-            ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .paragraph(let value): inline(value)
+            ForEach(0..<limit, id: \.self) { index in
+                switch blocks[index] {
+                case .paragraph(let value): inline(value, index, at: now)
                 case .title(let level, let title):
-                    inline(title).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline).bold()
+                    inline(title, index, at: now).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline).bold()
                 case .code(let language, let value): CodePanel(text: value, language: language)
                 case .rule: Divider()
                 case .quote(let value):
                     HStack {
                         RoundedRectangle(cornerRadius: 2).fill(LANStyle.border).frame(width: 3)
-                        inline(value).foregroundStyle(LANStyle.muted)
+                        inline(value, index, at: now, color: LANStyle.muted).foregroundStyle(LANStyle.muted)
                     }.fixedSize(horizontal: false, vertical: true)
                 case .table(let rows):
                     ScrollView(.horizontal) {
@@ -116,7 +57,8 @@ struct RichText: View {
                             ForEach(rows.indices, id: \.self) { row in
                                 GridRow {
                                     ForEach(rows[row].indices, id: \.self) { col in
-                                        inline(rows[row][col]).bold(row == 0).frame(maxWidth: 230, alignment: .leading)
+                                        Text(MarkdownBlock.inline(rows[row][col])).bold(row == 0)
+                                            .frame(maxWidth: 230, alignment: .leading)
                                     }
                                 }
                                 Divider()
@@ -127,6 +69,15 @@ struct RichText: View {
             }
         }
         .font(.callout).lineSpacing(5).textSelection(.enabled)
+        .task(id: reveal?.started) {
+            guard let reveal else { return }
+            while !Task.isCancelled {
+                let time = ProcessInfo.processInfo.systemUptime
+                frame = time
+                if reveal.finished(at: time) { return }
+                try? await Task.sleep(for: .seconds(ReplyReveal.tick))
+            }
+        }
         .environment(\.openURL, OpenURLAction { target in
             guard let scheme = target.scheme?.lowercased(), ["https", "http"].contains(scheme),
                   target.host != nil, target.user == nil, target.password == nil else { return .discarded }
@@ -154,10 +105,15 @@ struct RichText: View {
     }
 }
 
-struct TurnView: View {
+struct TurnView: View, Equatable {
     let turn: Turn
     let api: Gateway
     let thread: String
+    let reveal: ReplyReveal?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.api === rhs.api && lhs.thread == rhs.thread && lhs.turn == rhs.turn && lhs.reveal === rhs.reveal
+    }
 
     private var groups: [[TranscriptItem]] {
         var groups = [[TranscriptItem]]()
@@ -172,8 +128,9 @@ struct TurnView: View {
     }
 
     var body: some View {
+        let groups = self.groups
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                 if let row = group.first {
                     if row.type == "user" {
                         VStack(alignment: .trailing, spacing: 6) {
@@ -191,7 +148,10 @@ struct TurnView: View {
                         }.padding(.leading, 34).padding(.vertical, 5)
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     } else if row.type == "message" {
-                        if !row.displayText.isEmpty { RichText(text: row.displayText).padding(.vertical, 4) }
+                        if !row.displayText.isEmpty {
+                            RichText(text: row.displayText, reveal: index == groups.count - 1 ? reveal : nil)
+                                .padding(.vertical, 4)
+                        }
                         files(row)
                     } else if row.type == "tool" {
                         ToolSummary(rows: group, api: api, thread: thread)

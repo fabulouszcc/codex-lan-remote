@@ -10,6 +10,137 @@ import { DesktopClient } from '../server/desktop-client.mjs';
 import { FrameDecoder, encodeFrame } from '../server/desktop-ipc.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 
+async function pollingFixture(t, {active = false} = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const client = new DesktopNativeClient({controlThreadIds: ['chat']});
+  t.after(() => client.close());
+  client.initialized = client.capabilities.start = true;
+  const view = {
+    thread: { id:'chat', kind:'codex', hostId:'local', updatedAt:1, status:{type:active ? 'active' : 'idle'} },
+    turns: [{id:'turn', status:active ? 'inProgress' : 'completed', items:[]}]
+  };
+  const reads = [], states = [], sends = [];
+  client.call = async (method, args) => {
+    if (method === 'send_message_to_thread') {
+      sends.push(args.prompt);
+      return {threadId:'chat'};
+    }
+    assert.equal(method, 'read_thread');
+    reads.push(args.includeTurns);
+    return structuredClone(args.includeTurns ? view : {thread:view.thread});
+  };
+  client.on('threadState', e => states.push(e.change.conversationState));
+  await client.followThread('chat');
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return {client, view, reads, states, sends, advance};
+}
+
+test('foreground idle checks only metadata until activity or a full read is due', async t => {
+  const {client, reads, view, states, advance} = await pollingFixture(t);
+  const stop = client.watchThread('chat');
+  await advance(900);
+  assert.deepEqual(reads, [true,false]);
+  assert.equal(states.length, 1);
+  view.thread.status.type = 'active';
+  view.turns[0].status = 'inProgress';
+  await advance(900);
+  assert.deepEqual(reads, [true,false,false,true]);
+  assert.equal(states.at(-1).turns[0].status, 'inProgress');
+  await advance(300);
+  assert.equal(reads.length, 5);
+  stop();
+  await advance(1499);
+  assert.equal(reads.length, 5);
+  await advance(1);
+  assert.equal(reads.length, 6);
+});
+
+test('an unchanged idle timestamp cannot hide updates past the normal full-read interval', async t => {
+  const {client, reads, view, states, advance} = await pollingFixture(t);
+  client.watchThread('chat');
+  view.turns[0].items.push({id:'a',type:'agentMessage',text:'late completion'});
+  for (let i=0; i<5; i++) await advance(900);
+  assert.equal(states.length, 1);
+  await advance(500);
+  assert.deepEqual(reads, [true,false,false,false,false,false,true]);
+  assert.equal(states.at(-1).turns[0].items[0].text, 'late completion');
+});
+
+test('backgrounding after a metadata probe preserves the original full refresh deadline', async t => {
+  const {client, reads, advance} = await pollingFixture(t);
+  const stop = client.watchThread('chat');
+  await advance(900);
+  stop();
+  await advance(4099);
+  assert.deepEqual(reads, [true,false]);
+  await advance(1);
+  assert.deepEqual(reads, [true,false,true]);
+});
+
+test('a manual refresh during an idle metadata probe waits for actual chat content', async t => {
+  const {client, view, reads, states, advance} = await pollingFixture(t);
+  const call = client.call.bind(client), gate = Promise.withResolvers();
+  client.call = async (method, args) => {
+    const result = await call(method, args);
+    if (!args.includeTurns) await gate.promise;
+    return result;
+  };
+  client.watchThread('chat');
+  await advance(900);
+  const refresh = client.refresh('chat');
+  view.turns[0].id = 'changed';
+  gate.resolve();
+  await refresh;
+  assert.deepEqual(reads, [true,false,true]);
+  assert.equal(states.at(-1).turns[0].turnId, 'changed');
+});
+
+test('foreground watchers share reads and a reconnect does not postpone the next one', async t => {
+  const {client, reads, advance} = await pollingFixture(t,{active:true});
+  const first = client.watchThread('chat'), second = client.watchThread('chat');
+  await advance(200);
+  first(); first();
+  await advance(100);
+  assert.equal(reads.length, 2);
+  second();
+  await advance(250);
+  const last = client.watchThread('chat');
+  await advance(50);
+  assert.equal(reads.length, 3);
+  client.unfollowThread('chat');
+  last();
+  await advance(10000);
+  assert.equal(reads.length, 3);
+});
+
+test('a send racing a slow pre-write read triggers only serial reads, never a second write', async t => {
+  const {client, reads, view, states, sends, advance} = await pollingFixture(t);
+  const call = client.call.bind(client);
+  const gate = Promise.withResolvers();
+  client.call = async (method, args) => {
+    const result = await call(method, args);
+    if (method === 'read_thread') await gate.promise;
+    return result;
+  };
+  const stale = client.refresh('chat');
+  await client.startTurn('chat', 'once');
+  await advance(200);
+  assert.deepEqual(reads, [true,true]);
+  gate.resolve();
+  await stale;
+  await advance(1);
+  assert.equal(reads.length, 3);
+  view.turns[0].id = 'delayed';
+  await advance(220);
+  assert.equal(states.at(-1).turns[0].turnId, 'delayed');
+  await advance(1000);
+  assert.equal(reads.length, 4, 'new turn ends the temporary post-send boost');
+  assert.deepEqual(sends, ['once']);
+});
+
 async function fixture(t, Client = DesktopNativeClient, { discover = false, writable = true, root, name = 'mock', sendFields } = {}) {
   let pipePath = '\\\\.\\pipe\\codex-lan-test-' + randomUUID();
   const ownRoot = !root && process.platform !== 'win32';

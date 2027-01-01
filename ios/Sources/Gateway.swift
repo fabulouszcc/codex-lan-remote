@@ -201,6 +201,26 @@ final class Gateway {
         try await request("state", query: after.map { [URLQueryItem(name: "after", value: String($0))] } ?? [])
     }
 
+    func foregroundUpdate(_ chat: String, after previous: ChatUpdate? = nil) async throws -> ChatUpdate {
+        let scope = Scope(computer: fingerprint, thread: chat)
+        let fullQuery = [URLQueryItem(name: "live", value: "1"), URLQueryItem(name: "delta", value: "1")]
+        var query = fullQuery
+        if let previous, previous.scope == scope {
+            query.append(URLQueryItem(name: "after", value: String(previous.version)))
+        }
+        let state: Snapshot = try await request("state", query: query)
+        try Task.checkCancellation()
+        do {
+            return try ChatUpdate(state, scope: scope, after: previous)
+        } catch is ChatUpdate.MissingBaseline {
+            // A cancelled request can advance the gateway's window before its
+            // response arrives. Start a fresh window immediately, once.
+            guard previous != nil else { throw LANError.mismatched }
+            let fresh: Snapshot = try await request("state", query: fullQuery)
+            return try ChatUpdate(fresh, scope: scope)
+        }
+    }
+
     func send(_ operation: Operation, text: String) async throws {
         try await submit(operation, fields: operation.body(text))
     }

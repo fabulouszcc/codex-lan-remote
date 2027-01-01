@@ -89,6 +89,13 @@ public final class MainActivity extends Activity {
     private RemoteApi api;
     private volatile int generation;
     private boolean visible;
+    private boolean chatVisible;
+    private long observedProfiles = -1;
+    private void chatVisible(boolean value) {
+        if (value == chatVisible) return;
+        chatVisible = value;
+        SessionService.statePoll.visibility(value);
+    }
     private long stoppedAt;
     private boolean connectionGuideVisible;
     private LinearLayout pairingProgressCard;
@@ -188,7 +195,7 @@ public final class MainActivity extends Activity {
     private String displayedChat = "";
     private final Runnable prepareRows = () -> {
         final JSONObject thread=currentThread; final int revision=renderRevision;
-        if(thread==null||isDestroyed()||!renderGate.begin())return;
+        if(thread==null||isDestroyed()||!renderGate.begin(android.os.SystemClock.uptimeMillis()))return;
         final ChatAdapter page=chatAdapter;final String chat=thread.optString("id");
         renderWorker.execute(()->{try{
             java.util.List<ChatRows.Row> rows=ChatRows.build(sentMessages.project(thread));
@@ -217,7 +224,12 @@ public final class MainActivity extends Activity {
             EasyTierService.restore(this,currentKey());
         }catch(Exception ignored){toast("自动组网未启动，请在设置中检查 EasyTier");}
     }
-    private void scheduleRows(){if(!isDestroyed()&&currentThread!=null&&!renderHandler.hasCallbacks(prepareRows))renderHandler.post(prepareRows);}
+    private void scheduleRows() {
+        if (isDestroyed() || currentThread == null || renderHandler.hasCallbacks(prepareRows)) return;
+        long delay = currentThread.optString("id").equals(displayedChat)
+                ? renderGate.delay(android.os.SystemClock.uptimeMillis()) : 0;
+        renderHandler.postDelayed(prepareRows, delay);
+    }
     private int firstRowTop(){View first=scroll.getChildAt(0);return first==null?0:first.getTop();}
     private void deferRows(java.util.List<ChatRows.Row> rows){
         deferredRows=rows;
@@ -272,9 +284,22 @@ public final class MainActivity extends Activity {
             if(SessionService.USAGE_UPDATE.equals(intent.getAction())){updateUsageIndicator();return;}
             if(connectionGuideVisible || switchingComputer)return;
             if (api == null || SessionService.latest == null || !api.fingerprint.equals(SessionService.latest.optString("computer"))) return;
-            try {JSONObject saved=storage.load();if(saved!=null&&!isSending()&&api.fingerprint.equals(saved.optString("fingerprint"))
-                    &&(!api.address.equals(saved.optString("address"))||!modeForComputer.equals(saved.optString("networkMode","lan"))
-                    ||automaticRoute!=saved.optBoolean("autoRoute"))){api.cancel();loadComputer(saved);generation++;}render(SessionService.latest); } catch (Exception error) { status.setText("同步显示失败：" + error.getMessage()); }
+            try {
+                long revision = ComputerStore.revision();
+                if (observedProfiles != revision && !isSending()) {
+                    JSONObject saved = storage.load();
+                    if (saved != null && api.fingerprint.equals(saved.optString("fingerprint"))
+                            && (!api.address.equals(saved.optString("address"))
+                            || !modeForComputer.equals(saved.optString("networkMode","lan"))
+                            || automaticRoute != saved.optBoolean("autoRoute"))) {
+                        api.cancel();
+                        loadComputer(saved);
+                        generation++;
+                    }
+                    observedProfiles = revision;
+                }
+                render(SessionService.latest);
+            } catch (Exception error) { status.setText("同步显示失败：" + error.getMessage()); }
         }
     };
 
@@ -400,6 +425,8 @@ public final class MainActivity extends Activity {
         if (isSending() || !commandChannels.isEmpty() || creatingChat) { toast("请等待当前提交完成"); return; }
         if (composer != null && !selectedThreadId.isEmpty()) drafts.put(selectedThreadId,composer.getText().toString());
         connectionGuideVisible=true;
+        if(chatAdapter!=null)chatAdapter.reply.stop();
+        chatVisible(false);
         draftEtSelected=false;
         base(api == null ? "连接你的电脑" : "添加电脑", api == null ? "在电脑端生成二维码，用手机扫码连接。" : "已保存 " + computerLabel() + "，添加新电脑不会覆盖它。");
         ScrollView formScroll=new ScrollView(this);formScroll.setFillViewport(true);LinearLayout form=vertical();formScroll.addView(form);root.addView(formScroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -544,7 +571,8 @@ public final class MainActivity extends Activity {
         }catch(Exception error){toast("无法恢复配对流程，请重新扫码");}
     }
     private void showLaunchAnimation(){
-        if(isFinishing()||isDestroyed()||!android.animation.ValueAnimator.areAnimatorsEnabled())return;
+        // Returning to an existing pairing should expose the chat immediately.
+        if(api!=null||isFinishing()||isDestroyed()||!android.animation.ValueAnimator.areAnimatorsEnabled())return;
         android.view.ViewGroup decor=(android.view.ViewGroup)getWindow().getDecorView();if(launchAnimation!=null&&launchAnimation.getParent()!=null)return;
         launchAnimation=new LaunchAnimationView(this);decor.addView(launchAnimation,new android.view.ViewGroup.LayoutParams(-1,-1));LaunchAnimationView current=launchAnimation;
         current.play(()->{if(current.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)current.getParent()).removeView(current);if(launchAnimation==current)launchAnimation=null;});
@@ -563,7 +591,9 @@ public final class MainActivity extends Activity {
             LinearLayout card=vertical();card.setPadding(dp(10),dp(8),dp(10),dp(8));card.setBackground(rounded(surface(40,40,40),22));
             TextView title=text(computerLabel()+" · 连接方式",12,muted);title.setPadding(dp(10),dp(4),dp(10),dp(6));card.addView(title);
             final PopupWindow[] menu={null};final boolean[] busy={false},startedEt={false};
+            final Runnable[] release={null};
             Runnable cleanup=()->{
+                if(release[0]!=null){release[0].run();release[0]=null;}
                 if(startedEt[0])releaseSwitchNetwork(original);
                 startedEt[0]=false;
             };
@@ -587,14 +617,20 @@ public final class MainActivity extends Activity {
                     try{
                         startedEt[0]=!direct&&startSwitchNetwork(original);
                     }catch(Exception e){busy[0]=false;feedback.setText("无法启动组网，请在设置中检查 EasyTier");return;}
+                    release[0]=ConnectionRoutes.verifying(original.fingerprint);
                     worker.execute(()->{
                         try{
                             if(startedEt[0])awaitEtReady();
                             JSONObject verified=candidate.call("GET","/v1/state",null,null);
-                            runOnUiThread(()->{if(isDestroyed()||api!=original||generation!=epoch||!menu[0].isShowing())return;try{
-                                applyAddress(original,candidate,mode,verified);
-                                menu[0].dismiss();
-                            }catch(Exception e){cleanup.run();busy[0]=false;feedback.setText("切换未确认，请重试");}});
+                            runOnUiThread(()->{
+                                if(isDestroyed()||api!=original||generation!=epoch||!menu[0].isShowing()){
+                                    cleanup.run();return;
+                                }
+                                try{
+                                    applyAddress(original,candidate,mode,verified);
+                                    menu[0].dismiss();
+                                }catch(Exception e){cleanup.run();busy[0]=false;feedback.setText("切换未确认，请重试");}
+                            });
                         }catch(Exception e){runOnUiThread(()->{
                             cleanup.run();
                             if(menu[0].isShowing()){busy[0]=false;feedback.setText("连接未确认，请在设置中检查网络和地址");}
@@ -613,7 +649,8 @@ public final class MainActivity extends Activity {
         applyAddress(original,candidate,mode,verified,false);
     }
     private void applyAddress(RemoteApi original, RemoteApi candidate, String mode, JSONObject verified, boolean automatic) throws Exception {
-        if (!storage.changeAddress(original.fingerprint,original.address,candidate.address,mode,automatic))
+        if (!storage.acceptVerifiedRoute(original.fingerprint,original.token,original.address,automaticRoute,
+                candidate.address,mode,automatic))
             throw new Exception("电脑或网络已切换，请刷新后重试");
         original.cancel();
         api=candidate;
@@ -686,10 +723,12 @@ public final class MainActivity extends Activity {
         boolean et=ConnectionRoutes.ET.equals(mode);
         RemoteApi candidate=new RemoteApi(address,original.fingerprint,original.token,et);
         boolean starting=et&&startSwitchNetwork(original);
+        Runnable release=ConnectionRoutes.verifying(original.fingerprint);
         int epoch=generation;
         java.util.concurrent.atomic.AtomicBoolean cancelled=new java.util.concurrent.atomic.AtomicBoolean();
         Runnable cleanup=()->{
             if(!cancelled.compareAndSet(false,true))return;
+            release.run();
             candidate.cancel();
             if(starting)releaseSwitchNetwork(original);
             else if(et)EasyTierService.refreshTargets();
@@ -708,6 +747,7 @@ public final class MainActivity extends Activity {
                     }
                     try{
                         applyAddress(original,candidate,mode,verified);
+                        release.run();
                         editor.complete();
                     }catch(Exception e){cleanup.run();editor.failure(error(e));}
                 });
@@ -760,7 +800,9 @@ public final class MainActivity extends Activity {
         });
     }
     private void chatPage() {
+        if(chatAdapter!=null)chatAdapter.reply.stop();
         connectionGuideVisible=false;
+        chatVisible(visible && api != null && !switchingComputer);
         currentThread = null;
         base("", ""); root.removeAllViews();
         conversation=new ConversationViews(this,chatFiles);
@@ -821,7 +863,7 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams rail=new FrameLayout.LayoutParams(dp(ConversationRail.TOUCH_WIDTH),-1,android.view.Gravity.RIGHT);
         rail.rightMargin=-dp(9);transcript.addView(jumpRail,rail);railChat="";
         root.addView(transcript,new LinearLayout.LayoutParams(-1,0,1));
-        scroll.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScroll(AbsListView v,int first,int count,int total){highlightJumpRail(first);updateLatestJump();}public void onScrollStateChanged(AbsListView v,int state){listScrolling=state!=SCROLL_STATE_IDLE;if(!listScrolling&&deferredRows!=null){renderHandler.removeCallbacks(flushRows);java.util.List<ChatRows.Row> rows=deferredRows;deferredRows=null;applyRows(rows);}}});
+        scroll.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScroll(AbsListView v,int first,int count,int total){highlightJumpRail(first);updateLatestJump();}public void onScrollStateChanged(AbsListView v,int state){listScrolling=state!=SCROLL_STATE_IDLE;if(listScrolling)chatAdapter.reply.stop();if(!listScrolling&&deferredRows!=null){renderHandler.removeCallbacks(flushRows);java.util.List<ChatRows.Row> rows=deferredRows;deferredRows=null;applyRows(rows);}}});
         questionArea=new InlineQuestionsView(this,()->root.getHeight()-root.getPaddingTop()-root.getPaddingBottom());questionContent=vertical();questionArea.addView(questionContent);questionArea.setVisibility(View.GONE);questionSignature="";questionChat="";root.addView(questionArea,new LinearLayout.LayoutParams(-1,-2));
         runClock=new RunClock(this);
         LinearLayout.LayoutParams clockParams=new LinearLayout.LayoutParams(-2,-2);
@@ -1236,7 +1278,7 @@ public final class MainActivity extends Activity {
         send.setContentDescription(isSending()?"正在提交":stop?"停止当前回复":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
         JSONArray queued=currentThread==null?null:currentThread.optJSONArray("queuedMessages");if(queueChip!=null){int count=queued==null?0:queued.length();queueChip.setVisibility(count==0?View.GONE:View.VISIBLE);queueChip.setText("已排队 "+count+" 条 · 点击查看");}
         if(sendStatus!=null){
-            String hint=dictating?voiceStatus:!reason.isEmpty()?reason+(isSending()?"":" · 点此重新同步"):
+            String hint=dictating?voiceStatus:!reason.isEmpty()?reason+(isSending()||MobileState.connecting(currentState)?"":" · 点此重新同步"):
                     !empty&&("none".equals(action)||"steer".equals(action)||"queue".equals(action))
                     ? MobileState.composerHint(currentThread,action,sendMode(),false):"";
             if(!tools.hint(composeKey()).isEmpty())hint=tools.hint(composeKey());
@@ -1347,6 +1389,7 @@ public final class MainActivity extends Activity {
                 return saved!=null&&saved.accepted&&saved.questions.toString().equals(request.optJSONArray("questions").toString());
             }));
         }
+        if(currentThread==null||!displayedChat.equals(currentThread.optString("id")))chatAdapter.reply.stop();
         updateConnectionDot();updateUsageIndicator();
         if(book.receipts.containsKey(selectedThreadId)&&!isSending()&&!renderHandler.hasCallbacks(checkCurrentReceipt))
             renderHandler.post(checkCurrentReceipt);
@@ -1361,6 +1404,7 @@ public final class MainActivity extends Activity {
             selectChat.setText(missing ? "选择其他会话" : "Codex");
             fullTranscript=java.util.Collections.emptyList();
             status.setText(missing ? "会话不可用 · "+computerLabel()
+                : MobileState.connecting(state) ? "正在连接电脑…"
                 : state.optBoolean("online") ? "正在加载所选聊天历史…" : "离线 · 暂无该聊天的本地记录");
             status.setContentDescription(status.getText()+"，切换连接方式");
             latestJump.setVisibility(View.GONE);
@@ -1368,7 +1412,8 @@ public final class MainActivity extends Activity {
         }
         selectChat.setText(currentThread.optString("name", "Codex"));
         MobileState.QuestionState questionState=MobileState.questionState(currentThread);
-        status.setText(!state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
+        status.setText(MobileState.connecting(state) ? "正在连接电脑 · 显示本地记录"
+            : !state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
             : currentThread.optBoolean("ready")&&!"offline".equals(currentThread.optString("connectionMode")) ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":questionState!=MobileState.QuestionState.NONE?questionState.status:currentThread.optJSONArray("attentionRequests")!=null&&currentThread.optJSONArray("attentionRequests").length()>0?"等待电脑处理":!MobileState.activeTurnId(currentThread).isEmpty()?"正在处理":"已连接电脑")
             : currentThread.optBoolean("historyReady")?"历史可读 · 桌面聊天尚未就绪":"正在加载桌面聊天…");
         if (SessionService.message.contains("保存失败")) status.append(" · " + SessionService.message);
@@ -1377,7 +1422,9 @@ public final class MainActivity extends Activity {
         status.setContentDescription(status.getText()+"，切换连接方式");
         refreshModelLabel();
         setButtons(currentThread.optBoolean("ready"));if(modelEnabled)loadModels(false);
-        renderRevision++;if(!currentThread.optString("id").equals(displayedChat))deferredRows=null;if(!renderHandler.hasCallbacks(prepareRows))renderHandler.postDelayed(prepareRows,100);
+        renderRevision++;
+        if (!currentThread.optString("id").equals(displayedChat)) deferredRows = null;
+        scheduleRows();
     }
     private void updateConnectionDot(){
         if(connectionDot==null)return;String state=UsagePresentation.connection(currentState,currentThread,SessionService.message);int color;
@@ -1532,11 +1579,22 @@ public final class MainActivity extends Activity {
         fullTranscript=rows;
         rows=ChatRows.visible(fullTranscript,expandedWork);
         String chat=currentThread.optString("id");boolean switched=!chat.equals(displayedChat);
-        if(!switched&&chatAdapter.matches(rows))return;
         int first=scroll.getFirstVisiblePosition();View firstView=scroll.getChildAt(0);int top=firstView==null?scroll.getPaddingTop():firstView.getTop();
         String anchor=first<chatAdapter.getCount()?chatAdapter.getItem(first).key:"";
         View last=scroll.getChildAt(scroll.getChildCount()-1);
         boolean bottom=switched||scroll.followingResize()||chatAdapter.getCount()==0||(scroll.getLastVisiblePosition()>=chatAdapter.getCount()-1&&(last==null||last.getBottom()<=scroll.getHeight()-scroll.getPaddingBottom()+dp(80)));
+        // Capture the reading position before flushing any pending text.
+        // Completion can add several lines even if the message key is unchanged.
+        boolean pending=bottom&&chatAdapter.reply.hasHiddenText();
+        if(bottom&&visible&&hasWindowFocus()&&!connectionGuideVisible&&!listScrolling&&api!=null&&
+            currentState!=null&&currentState.optBoolean("online")&&selectedThreadId.equals(chat)){
+            if(switched||"full".equals(currentState.optString("sync")))chatAdapter.reply.stop();
+            chatAdapter.reply.observe(api.fingerprint,currentThread,rows);
+        }else chatAdapter.reply.stop();
+        if(!switched&&chatAdapter.matches(rows)){
+            if(pending&&!chatAdapter.reply.hasHiddenText())scroll.followReply();
+            return;
+        }
         displayedChat=chat;chatAdapter.replace(rows);updateJumpRail();
         if(bottom){if(!rows.isEmpty())scroll.toBottom();}
         else{
@@ -1561,6 +1619,7 @@ public final class MainActivity extends Activity {
         }else jumpToRow(key);
     }
     private void jumpToRow(String key){
+        chatAdapter.reply.stop();
         for(int i=0;i<chatAdapter.getCount();i++)if(chatAdapter.getItem(i).key.equals(key)){scroll.anchorAt(i,0);return;}
         toast("这条记录已更新，请重新选择");
     }
@@ -1769,6 +1828,7 @@ public final class MainActivity extends Activity {
         try{byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(java.nio.charset.StandardCharsets.UTF_8));StringBuilder hex=new StringBuilder();for(byte value:digest)hex.append(String.format(java.util.Locale.ROOT,"%02x",value&255));return hex.toString();}catch(Exception ignored){throw new IllegalStateException("SHA-256 unavailable");}
     }
     private final class ChatAdapter extends BaseAdapter {
+        private final ReplyAnimator reply=new ReplyAnimator(scroll);
         private java.util.List<ChatRows.Row> rows=java.util.Collections.emptyList();
         private final java.util.Map<String,Long> ids=new java.util.HashMap<>();private long nextId;
         boolean matches(java.util.List<ChatRows.Row> value){if(value.size()!=rows.size())return false;for(int i=0;i<value.size();i++)if(!value.get(i).key.equals(rows.get(i).key)||!value.get(i).signature.equals(rows.get(i).signature))return false;return true;}
@@ -1787,7 +1847,7 @@ public final class MainActivity extends Activity {
             }else if("tools".equals(row.type))wrapper.addView(toolGroup(row));
             else if("gallery".equals(row.type)||"generated".equals(row.type))wrapper.addView(gallery(row));
             else if("user".equals(row.type)||"message".equals(row.type)){
-                wrapper.addView(conversation.message(row.data,"user".equals(row.type),currentThread.optString("id"),api));
+                wrapper.addView(conversation.message(row.data,"user".equals(row.type),currentThread.optString("id"),api,reply.forRow(row)));
             }
             else if("activity".equals(row.type))wrapper.addView(conversation.activity(row.data));
             else if("outcome".equals(row.type))wrapper.addView(text(row.data.optString("label"),14,muted));
@@ -2525,6 +2585,7 @@ public final class MainActivity extends Activity {
     private void toast(String value) { Toast.makeText(this, value, Toast.LENGTH_LONG).show(); }
     @Override protected void onStart() {
         super.onStart(); visible = true;
+        chatVisible(api != null && !connectionGuideVisible && !switchingComputer);
         if(appUpdates!=null)appUpdates.resume();
         android.content.IntentFilter filter = new android.content.IntentFilter(SessionService.UPDATE);filter.addAction(PairingCoordinator.UPDATE);filter.addAction(SessionService.USAGE_UPDATE);
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(updates, filter, RECEIVER_NOT_EXPORTED); else registerReceiver(updates, filter);
@@ -2544,6 +2605,7 @@ public final class MainActivity extends Activity {
         renderHandler.post(checkCurrentReceipt);
     }
     @Override protected void onPause(){
+        if(chatAdapter!=null)chatAdapter.reply.stop();
         cancelVoice();
         View focused=getCurrentFocus();if(focused!=null){((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focused.getWindowToken(),0);focused.clearFocus();}
         if(root!=null)root.requestFocus();super.onPause();
@@ -2551,6 +2613,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPostResume(){super.onPostResume();getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);if(root!=null)root.requestFocus();}
     @Override protected void onStop() {
         visible=false;
+        chatVisible(false);
         stoppedAt=android.os.SystemClock.elapsedRealtime();
         if(promptView!=null)promptView.bind(null);
         renderHandler.removeCallbacks(checkCurrentReceipt);
@@ -2564,6 +2627,7 @@ public final class MainActivity extends Activity {
         if(tools!=null)tools.clearProgress();cancelVoice();renderHandler.removeCallbacks(themeClock);networkRestoreAttempted=false;generation++;modelOpenWanted="";modelLoading.clear(); unregisterReceiver(updates); if (api != null) { getPreferences(MODE_PRIVATE).edit().putString("selected:" + api.fingerprint,selectedThreadId).apply(); api.cancel(); } commands.clear();for(RemoteApi channel:commandChannels.values())channel.cancel();commandChannels.clear(); dismissRailPreview();dismissModelPopup();if(usagePopup!=null)usagePopup.dismiss();if(jumpRail!=null)jumpRail.cancel();super.onStop(); }
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
+        if(!focused&&chatAdapter!=null)chatAdapter.reply.stop();
         if(focused&&appUpdates!=null)appUpdates.focus();
         if(focused&&visible&&promptView!=null&&composer!=null)promptView.bind(currentSuggestion());
     }

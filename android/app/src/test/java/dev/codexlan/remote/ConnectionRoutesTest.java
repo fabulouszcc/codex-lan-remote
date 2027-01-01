@@ -144,4 +144,30 @@ public class ConnectionRoutesTest {
         chat.put("writable",false);
         assertTrue(ConnectionRoutes.chatStatus(state,"t").contains("只读"));
     }
+
+    @Test public void manualValidationTemporarilyHoldsOnlyTheSameComputerProbe() {
+        Runnable first = ConnectionRoutes.verifying(A);
+        Runnable second = ConnectionRoutes.verifying(A);
+        first.run();
+        assertTrue(ConnectionRoutes.checkingManualRoute(A));
+        assertFalse(ConnectionRoutes.checkingManualRoute(B));
+        second.run();
+        assertFalse(ConnectionRoutes.checkingManualRoute(A));
+    }
+
+    @Test public void verifiedManualChoiceCanOvertakeSmartProbeButNotRepairOrManualChange() throws Exception {
+        ComputerProfiles profiles = ComputerProfiles.migrate(connection(A,LAN),null,"lan");
+        assertTrue(profiles.changeAddress(A,LAN,LAN,"lan",true));
+        JSONObject saved = profiles.load();
+        String token = saved.getString("token");
+        assertTrue(profiles.acceptProbe(saved,ET,"easytier"));
+        assertFalse(profiles.acceptVerifiedRoute(A,"other",LAN,true,NEW,"lan",false));
+        assertFalse(profiles.acceptVerifiedRoute(B,token,LAN,true,NEW,"lan",false));
+        assertTrue(profiles.acceptVerifiedRoute(A,token,LAN,true,NEW,"lan",false));
+        assertFalse(profiles.load().getBoolean("autoRoute"));
+        assertEquals(ET,profiles.load().getJSONObject("addresses").getString("easytier"));
+        assertFalse(profiles.acceptVerifiedRoute(A,token,LAN,true,ET,"easytier",false));
+        assertFalse(profiles.acceptVerifiedRoute(A,token,LAN,false,ET,"easytier",false));
+        assertEquals(NEW,profiles.load().getString("address"));
+    }
 }

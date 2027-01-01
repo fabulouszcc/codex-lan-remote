@@ -8,6 +8,17 @@ import java.util.List;
 /** A typed hint is only a candidate. A route is saved after a pinned, authenticated read. */
 final class ConnectionRoutes {
     static final String LAN="lan", ET="easytier", AUTO="auto";
+
+    // Both the connection editor and automatic route commits run on the main
+    // looper. Hold only the commit while the user verifies a manual route.
+    private static final java.util.Map<String,Object> verifying = new java.util.HashMap<>();
+    static Runnable verifying(String computer) {
+        Object ticket = new Object();
+        verifying.put(computer, ticket);
+        return () -> verifying.remove(computer, ticket);
+    }
+    static boolean checkingManualRoute(String computer) { return verifying.containsKey(computer); }
+
     static final class Route {
         final String mode,address;
         Route(String mode,String address) { this.mode=mode; this.address=address; }

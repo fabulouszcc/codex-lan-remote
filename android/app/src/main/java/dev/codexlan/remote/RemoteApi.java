@@ -30,6 +30,7 @@ final class RemoteApi {
     private final SSLContext ssl;
     private final javax.net.ssl.SSLSocketFactory socketFactory;
     private final javax.net.ssl.HostnameVerifier verifier;
+    private volatile boolean retired;
     private final Set<HttpsURLConnection> connections = ConcurrentHashMap.newKeySet();
     RemoteApi(String address, String fingerprint, String token) throws Exception {
         this(address,fingerprint,token,false);
@@ -81,6 +82,11 @@ final class RemoteApi {
         c.setHostnameVerifier(verifier);
         c.setInstanceFollowRedirects(false);
         connections.add(c);
+        if (retired) {
+            connections.remove(c);
+            c.disconnect();
+            throw new java.io.InterruptedIOException("读取已取消");
+        }
         return c;
     }
 
@@ -161,5 +167,9 @@ final class RemoteApi {
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();try(InputStream input=connection.getInputStream()){byte[] block=new byte[16384];int count;while((count=input.read(block))!=-1){if(bytes.size()+count>32*1024*1024)throw new Exception("文件超过 32 MB");bytes.write(block,0,count);}}return bytes.toByteArray();
         }finally{connections.remove(connection);connection.disconnect();}
     }
+    // A retired poll channel is never reused. This also closes the race where
+    // the selection changed before connect() registered the socket.
+    void retireRead() { retired = true; cancel(); }
+    boolean retired() { return retired; }
     void cancel() { for (HttpsURLConnection connection : connections) connection.disconnect(); }
 }

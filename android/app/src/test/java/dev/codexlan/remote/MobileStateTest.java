@@ -498,12 +498,12 @@ public class MobileStateTest {
         thread.put("ready",false);assertEquals(1,ChatRows.build(thread).size());
     }
     @Test public void aNewDesktopMessageDuringPreparationCannotStarveTheChatList(){
-        RenderGate gate=new RenderGate();assertTrue(gate.begin());
+        RenderGate gate=new RenderGate();assertTrue(gate.begin(0));
         // Many newer snapshots arrive while revision 1 is being prepared.
-        for(int revision=2;revision<200;revision++)assertFalse(gate.begin());
-        assertTrue(gate.complete(1,true));assertTrue(gate.begin());assertTrue(gate.complete(200,true));
+        for(int revision=2;revision<200;revision++)assertFalse(gate.begin(0));
+        assertTrue(gate.complete(1,true));assertTrue(gate.begin(0));assertTrue(gate.complete(200,true));
         // An old chat/page must never overwrite the newly selected chat.
-        assertTrue(gate.begin());assertFalse(gate.complete(201,false));assertTrue(gate.begin());assertTrue(gate.complete(202,true));
+        assertTrue(gate.begin(0));assertFalse(gate.complete(201,false));assertTrue(gate.begin(0));assertTrue(gate.complete(202,true));
     }
     @Test public void gatewayRestartReselectsMissingChatButKeepsLoadingAndUnchangedRows() throws Exception {
         JSONArray rows = new JSONArray();

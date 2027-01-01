@@ -39,6 +39,11 @@ public final class EasyTierService extends Service {
 
     @Override public android.os.IBinder onBind(Intent intent){return null;}
 
+    // The app-owned network can still be discovering peers after the service
+    // has started. No gateway request has been sent in this case.
+    static final class Connecting extends IOException {
+        Connecting(String message) { super(message); }
+    }
     static boolean ready(){
         EasyTierService s=instance;
         return s!=null && running && !s.stopping && !s.virtualAddress.isEmpty();
@@ -242,7 +247,7 @@ public final class EasyTierService extends Service {
         EasyTierService s=instance;
         if(s==null || !running)return null; // An independently managed network.
         EasyTierLinks current=s.links;
-        if(current==null || s.stopping)throw new IOException("应用内组网正在启动");
+        if(current==null || s.stopping)throw new Connecting("应用内组网正在启动");
         String target=EasyTierLinks.target(current.profile,address);
         if(target==null){
             if(current.profile.address.equals(java.net.URI.create(address).getHost()))
@@ -269,7 +274,7 @@ public final class EasyTierService extends Service {
         EasyTierLinks next=s.links;
         if(s.stopping || s!=instance || next==null || next.port(pin,target)==0
                 || !s.reachable.contains(host) || host.equals(s.virtualAddress))
-            throw new IOException("尚未连接到 EasyTier 中的电脑");
+            throw new Connecting("尚未连接到 EasyTier 中的电脑");
         return next;
     }
 

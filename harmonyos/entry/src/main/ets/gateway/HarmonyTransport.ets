@@ -55,9 +55,13 @@ export class HarmonyTransport implements Transport {
   }
 
   private sessions: Set<rcp.Session> = new Set<rcp.Session>()
+  private poll: rcp.Session | undefined = undefined
+  private pollKey: string = ''
 
   close(): void {
     this.generation++
+    this.poll = undefined
+    this.pollKey = ''
     this.sessions.forEach((session: rcp.Session) => { session.close() })
     this.sessions.clear()
   }
@@ -69,7 +73,12 @@ export class HarmonyTransport implements Transport {
     const headers: rcp.RequestHeaders = { 'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream', 'Accept-Encoding': 'identity' }
     if (token.length > 0) headers['Authorization'] = 'Bearer ' + token
     if (operationId.length > 0) headers['Idempotency-Key'] = operationId
-    const target = this.route(endpoint) + path
+    const route = this.route(endpoint)
+    const target = route + path
+    // Keep only the single sequential state stream warm. File transfers and
+    // commands must not wait behind a long poll, or share its trust context.
+    const pollKey = path.startsWith('/v1/state?') && !body && !remove ?
+      route + '|' + endpoint.address + '|' + pin + '|' + token : ''
     const version = this.generation
     const request = body ? new rcp.Request(target, 'POST', headers, body) : new rcp.Request(target, remove ? 'DELETE' : 'GET', headers)
     // Isolate new connections from other computers, never forward authorisation to a redirect.
@@ -83,7 +92,7 @@ export class HarmonyTransport implements Transport {
     const attempts = endpoint.viaET && !body && !remove && ['/v1/threads', '/v1/info'].includes(path) ? 10 : 1
     const deadline = Date.now() + 16000
     for (let step = 0; step < attempts && version === this.generation; step++) {
-      try { return await this.fetch(request, config, path) } catch {
+      try { return await this.fetch(request, config, path, pollKey) } catch {
         if (step + 1 === attempts || Date.now() > deadline) break
         await new Promise<void>((done) => { setTimeout(() => done(), 650) })
       }
@@ -91,15 +100,31 @@ export class HarmonyTransport implements Transport {
     throw Error('无法连接电脑')
   }
 
-  private async fetch(request: rcp.Request, config: rcp.Configuration, path: string): Promise<WireReply> {
-    const session = rcp.createSession({ requestConfiguration: config })
+  private async fetch(request: rcp.Request, config: rcp.Configuration, path: string, pollKey: string): Promise<WireReply> {
+    if (pollKey && this.poll && this.pollKey !== pollKey) {
+      if (this.sessions.delete(this.poll)) this.poll.close()
+      this.poll = undefined
+    }
+    const session = (pollKey ? this.poll : undefined) ?? rcp.createSession({ requestConfiguration: config })
+    if (pollKey) {
+      this.pollKey = pollKey
+      this.poll = session
+    }
     this.sessions.add(session)
+    let reuse = false
     try {
       const response = await session.fetch(request)
+      reuse = !!pollKey && response.statusCode === 200
       if (path.startsWith('/v1/file?')) return { status: response.statusCode, bytes: response.body, body: '' }
       return { status: response.statusCode, body: response.toString() || '' }
     } finally {
-      if (this.sessions.delete(session)) session.close()
+      if (!reuse && this.sessions.delete(session)) {
+        if (this.poll === session) {
+          this.poll = undefined
+          this.pollKey = ''
+        }
+        session.close()
+      }
     }
   }
 }

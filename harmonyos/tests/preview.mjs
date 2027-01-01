@@ -75,6 +75,8 @@ function page(showChat) {
       finished() { return '' }
       async allow() { return false }
     }
+    const accessibility = { isAnimationReduceEnabledSync: () => false, isOpenTouchGuideSync: () => false }
+    const deviceInfo = { sdkApiVersion: 23 }
     const et = { available: () => false }
     const scanBarcode = { startScanForResult: async () => { throw Error('离线预览不调用相机') } }
     const util = { generateRandomUUID: () => { throw Error('离线预览不可发送消息') } }

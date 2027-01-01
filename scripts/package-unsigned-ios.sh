@@ -2,7 +2,7 @@
 # Package an iPhone build from a tagged source tree, without a developer account.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version="${1:?Usage: scripts/package-unsigned-ios.sh 0.7.0}"
+version="${1:?Usage: scripts/package-unsigned-ios.sh 1.0.0}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 tag="v$version"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"

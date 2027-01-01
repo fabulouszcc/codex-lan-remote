@@ -45,6 +45,12 @@ export interface FileRef {
 
 export interface TimelineRow {
   type: string
+  id?: string
+  phase?: string
+  delivery?: string
+  completedAtMs?: number
+  final?: boolean
+  questions?: Question[]
   text?: string
   title?: string
   toolType?: string
@@ -170,6 +176,7 @@ interface Activity {
 
 export interface Thread extends ThreadName {
   turns: Turn[]
+  turnOrder?: string[]
   model?: string
   reasoningEffort?: string
   serviceTier?: string
@@ -191,12 +198,16 @@ export interface Thread extends ThreadName {
 
 export interface Snapshot {
   version: number
+  sync?: string
+  baseVersion?: number
   desktopConnected: boolean
   threads: Thread[]
 }
 
 export interface Line {
   user: boolean
+  replyId?: string
+  phase?: string
   text: string
   files?: FileRef[]
   tools?: TimelineRow[]
@@ -266,10 +277,17 @@ export function invitation(raw: string, now: number = Date.now()): Invitation {
 export function lines(turn: Turn): Line[] {
   const rows: Line[] = []
   if (Array.isArray(turn.timeline)) {
-    turn.timeline.forEach((row: TimelineRow) => {
+    turn.timeline.forEach((row: TimelineRow, index: number) => {
       const files = row.files?.filter((f: FileRef) => validPin(f.id) && !!f.name)
       if ((row.type === 'user' || row.type === 'message') && (row.text || files?.length)) {
-        rows.push({ user: row.type === 'user', text: visibleText(row.text || '', files || []), files: files, quotes: row.quotes })
+        const line: Line = { user: row.type === 'user', text: visibleText(row.text || '', files || []),
+          files: files, quotes: row.quotes }
+        if (!line.user && line.text && !files?.length && !row.quotes?.length && !row.questions?.length &&
+          row.delivery !== 'async' && row.status !== 'failed' && row.status !== 'interrupted') {
+          line.replyId = row.id || 'message:' + index
+          line.phase = row.phase
+        }
+        rows.push(line)
       } else if (row.type === 'tool' && row.title && row.toolType) {
         const prior = rows[rows.length - 1]
         if (prior?.tools && sameGroup(prior.tools[0], row)) {
@@ -284,7 +302,9 @@ export function lines(turn: Turn): Line[] {
   }
   if (!rows.length) {
     if (turn.input) rows.push({ user: true, text: turn.input })
-    turn.agentMessages?.forEach((text: string) => { rows.push({ user: false, text: text }) })
+    turn.agentMessages?.forEach((text: string, index: number) => {
+      rows.push({ user: false, text: text, replyId: 'agent:' + index })
+    })
   }
   if (turn.failureReason) rows.push({ user: false, text: turn.failureReason })
   else if (turn.status === 'interrupted') rows.push({user: false, text: '你已停止' +
@@ -324,6 +344,130 @@ export function selected(state: Snapshot, id: string): Thread | undefined {
   if (!thread || !Array.isArray(thread.turns)) return undefined
   if (state.desktopConnected !== true) thread.ready = false
   return thread
+}
+
+// One window per selection, never shared between reconnects, profiles or
+// read-only history. Deltas replace whole turns, never live permissions.
+export class ChatWindow {
+  version: number = -1
+  private turns: Map<string, Turn> = new Map<string, Turn>()
+  private id: string
+
+  constructor(id: string) { this.id = id }
+
+  private resync(): undefined {
+    if (this.version < 0) throw Error('无法读取完整聊天')
+    this.version = -1
+    this.turns.clear()
+    return undefined
+  }
+
+  apply(state: Snapshot): Thread | undefined {
+    const thread = selected(state, this.id)
+    if (!thread) throw Error('需要重新选择')
+    const delta = state.sync === 'delta'
+    const order = thread.turnOrder
+    if (delta && (this.version < 0 || state.baseVersion !== this.version ||
+      state.version < this.version || !Array.isArray(order))) return this.resync()
+    const changed = new Map<string, Turn>()
+    for (const turn of thread.turns) {
+      if (!turn?.id || changed.has(turn.id)) return this.resync()
+      changed.set(turn.id, turn)
+    }
+    if (delta && order) {
+      const turns: Turn[] = []
+      const next = new Map<string, Turn>()
+      for (const id of order) {
+        const turn = changed.get(id) || this.turns.get(id)
+        if (!turn || next.has(id)) return this.resync()
+        changed.delete(id)
+        turns.push(turn)
+        next.set(id, turn)
+      }
+      if (changed.size) return this.resync()
+      thread.turns = turns
+      this.turns = next
+    } else {
+      this.turns = changed
+    }
+    this.version = state.version
+    return thread
+  }
+}
+
+// A final packet can carry the entire answer and clear activeTurnId at once.
+// Only a continuous, foreground subscription can start (or keep) a reveal.
+export function revealTurn(previous: Thread | undefined, current: Thread, incremental: boolean): string {
+  if (!incremental || !previous?.ready || !current.ready || !previous.historyReady || !current.historyReady ||
+    previous.id !== current.id || previous.metadataOnly || current.metadataOnly ||
+    previous.connectionMode === 'offline' || current.connectionMode === 'offline' ||
+    current.questions?.length || current.approvals?.length || current.attentionRequests?.length) return ''
+  const old = previous.turns[previous.turns.length - 1]
+  const tail = current.turns[current.turns.length - 1]
+  if (!tail?.id || old?.id !== tail.id || tail.failureReason ||
+    (current.activeTurnId && current.activeTurnId !== tail.id)) return ''
+  const running = old.status === 'inProgress' && previous.activeTurnId === old.id
+  if (tail.status === 'inProgress') return running && current.activeTurnId === tail.id ? tail.id : ''
+  return tail.status === 'completed' && (running || old.status === 'completed') ? tail.id : ''
+}
+
+export interface ReplyStart { prefix: string; at: number }
+export interface DisplayRow { key: string; line: Line; start?: ReplyStart }
+interface TurnRows { turn: Turn; rows: DisplayRow[] }
+
+// Avoid reformatting the whole chat or serializing its tool bodies as
+// ArkUI ForEach keys on every token. Keep only the current ordered window.
+export class TimelineRows {
+  private groups: Map<string, TurnRows> = new Map<string, TurnRows>()
+  private nextKey: number = 0
+  private order: Turn[] | undefined = undefined
+  private liveTurn: string = ''
+
+  clear(): void {
+    this.groups.clear()
+    this.order = undefined
+    this.liveTurn = ''
+  }
+
+  update(turns: Turn[], revealId: string = ''): DisplayRow[] | undefined {
+    const before = this.order
+    const tail = turns[turns.length - 1]
+    const live = tail?.id === revealId && (tail.status === 'inProgress' || tail.status === 'completed') &&
+      !tail.failureReason ? revealId : ''
+    if (before && live === this.liveTurn && before.length === turns.length &&
+      turns.every((turn: Turn, i: number) => turn === before[i])) return undefined
+    const next = new Map<string, TurnRows>()
+    const result: DisplayRow[] = []
+    for (const turn of turns) {
+      const previous = this.groups.get(turn.id)
+      const flush = this.liveTurn === turn.id && live !== turn.id
+      const rows = previous && previous.turn === turn && !flush ? previous.rows :
+        lines(turn).map((line: Line, i: number, all: Line[]): DisplayRow => {
+          const prior = previous?.rows[i]
+          // Keep the component and its display clock when a final packet
+          // closes the turn. Repeated terminal snapshots may only retain it.
+          const eligible = live === turn.id && previous && before?.[before.length - 1] === previous.turn &&
+            all.length >= previous.rows.length && i === all.length - 1 && line.replyId
+          const grow = eligible && previous && (previous.turn.status === 'inProgress' ||
+            (turn.status === 'completed' && prior?.start && line.text === prior.line.text)) && (prior ?
+            prior.line.replyId === line.replyId && (prior.line.phase === 'commentary') === (line.phase === 'commentary') &&
+              line.text.startsWith(prior.line.text) :
+            !previous.rows.some((old: DisplayRow) => old.line.replyId === line.replyId))
+          if (prior && (!prior.start || grow) && prior.line.text === line.text &&
+            JSON.stringify(prior.line) === JSON.stringify(line)) return prior
+          if (grow && prior?.start) return {key: prior.key, line: line, start: prior.start}
+          const row: DisplayRow = { key: (++this.nextKey).toString(), line: line }
+          if (grow) row.start = {prefix: prior?.line.text || '', at: Date.now()}
+          return row
+        })
+      next.set(turn.id, { turn: turn, rows: rows })
+      rows.forEach((row: DisplayRow) => { result.push(row) })
+    }
+    this.order = turns
+    this.liveTurn = live
+    this.groups = next
+    return result
+  }
 }
 
 export function validProfile(profile: Profile): boolean {
@@ -540,10 +684,12 @@ export class Gateway {
     return thread
   }
 
-  async state(p: Profile, after: number = -1): Promise<Snapshot> {
-    const path = after < 0 ? '/v1/state' : '/v1/state?after=' + after.toString()
+  async state(p: Profile, after: number = -1, live: boolean = false): Promise<Snapshot> {
+    let path = '/v1/state?delta=1'
+    if (live) path += '&live=1'
+    if (after >= 0) path += '&after=' + after.toString()
     const state: Snapshot = JSON.parse(await this.request(p, path)) as Snapshot
-    if (!Number.isSafeInteger(state.version) || !Array.isArray(state.threads)) throw Error('状态不可用')
+    if (!Number.isSafeInteger(state.version) || state.version < 0 || !Array.isArray(state.threads)) throw Error('状态不可用')
     return state
   }
 

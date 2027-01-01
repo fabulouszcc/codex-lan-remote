@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import {
-  Gateway, canCommand, elapsed, formAnswers, invitation, lines, operationFor, recommendation, selected, validProfile
+  ChatWindow, TimelineRows, Gateway, canCommand, elapsed, formAnswers, invitation, lines, operationFor, recommendation, selected, validProfile
 } from '../entry/src/main/ets/gateway/Protocol.ts'
 import {
   initialEffort, menuLeft, menuWidth, modelName, effortLabel, steps, stepIndex
@@ -16,6 +16,75 @@ const profile = { ...base, name:'A', token:'b'.repeat(64) }
 const active = { id:'a', name:'one', turns:[{id:'t',status:'completed'}], ready:true, writable:true,
   capabilities:{ start:true, steer:true }, promptSuggestion:{turnId:'t',text:'完整推荐\n保留换行'} }
 const pending = { id:'abc-def-0000000000', threadId:'a', op:'start' }
+
+test('only foreground polls request live updates, including the first request', async () => {
+  const calls = []
+  const api = new Gateway({async exchange(_,path,body) {
+    assert.equal(body,'')
+    calls.push(path)
+    return {status:200,body:JSON.stringify({version:5,desktopConnected:true,threads:[active]})}
+  }})
+  const chat = new ChatWindow('a')
+  assert.equal(chat.apply(await api.state(profile,chat.version,true)).turns[0].id,'t')
+  await api.state(profile,chat.version,true)
+  await api.state(profile,chat.version,false)
+  assert.deepEqual(calls,['/v1/state?delta=1&live=1','/v1/state?delta=1&live=1&after=5','/v1/state?delta=1&after=5'])
+})
+
+test('selected chat restores only unchanged turns, honors deletion and never caches controls', () => {
+  const chat = new ChatWindow('a')
+  const previous = {id:'old',input:'cached',status:'completed'}
+  const update = {id:'t',status:'inProgress',agentMessages:['partial']}
+  chat.apply({version:3,sync:'full',desktopConnected:true,threads:[
+    {...active,turns:[{id:'gone'},previous,active.turns[0]]}]})
+  const thread=chat.apply({version:4,sync:'delta',baseVersion:3,desktopConnected:true,threads:[
+    {id:'a',ready:true,writable:false,turns:[update],turnOrder:['t','old']}]})
+  assert.deepEqual(thread.turns,[update,previous])
+  assert.equal(thread.turns[1],previous)
+  assert.equal(thread.promptSuggestion,undefined)
+  assert.equal(operationFor(thread),'')
+  const offline=chat.apply({version:5,sync:'delta',baseVersion:4,desktopConnected:false,threads:[
+    {...active,turns:[],turnOrder:['old']}]})
+  assert.equal(offline.ready,false)
+  assert.equal(operationFor(offline),'')
+  assert.deepEqual(offline.turns,[previous])
+  assert.equal(chat.apply({version:6,desktopConnected:true,threads:[active]}).turns.length,1)
+})
+
+test('damaged deltas reset to a full read once and never use a different selection', () => {
+  const chat = new ChatWindow('a')
+  const frame = {version:3,sync:'full',desktopConnected:true,threads:[active]}
+  for (const edit of [{baseVersion:2},{version:2},{threads:[{...active,turnOrder:['t','t']}]},
+    {threads:[{...active,turnOrder:['missing']}]},{threads:[{...active,turnOrder:[]}]},
+    {threads:[active]},{threads:[{...active,turnOrder:['t'],turns:[...active.turns,...active.turns]}]}]) {
+    chat.apply(frame)
+    const delta={...frame,sync:'delta',baseVersion:3,threads:[{...active,turnOrder:['t']}],...edit}
+    assert.equal(chat.apply(delta),undefined)
+    assert.equal(chat.version,-1)
+    assert.throws(()=>chat.apply(delta),/完整聊天/)
+  }
+  assert.throws(()=>chat.apply({...frame,threads:[{...active,metadataOnly:true}]}),/重新选择/)
+  assert.throws(()=>new ChatWindow('b').apply(frame),/重新选择/)
+})
+
+test('streamed changes reuse unchanged rows and only a changed tool or message receives a new key', () => {
+  const timeline = new TimelineRows()
+  const old = {id:'old',input:'history'}
+  const tool = {type:'tool',toolType:'commandExecution',title:'执行命令',output:'one'}
+  const running = {id:'run',timeline:[{type:'user',text:'go'},tool,{type:'message',text:'before'}]}
+  const first = timeline.update([old,running])
+  assert.equal(timeline.update([old,running]),undefined)
+  const next = timeline.update([old,{...running,timeline:[running.timeline[0],tool,{type:'message',text:'after'}]}])
+  for (const i of [0,1,2]) assert.equal(first[i],next[i])
+  assert.notEqual(first[3].key,next[3].key)
+  assert.equal(next[3].line.text,'after')
+  const changed = timeline.update([{...running,timeline:[running.timeline[0],{...tool,output:'two'}]}])
+  assert.notEqual(changed[1].key,first[2].key)
+  assert.equal(changed[0],first[1])
+  assert.equal(changed.length,2)
+  timeline.clear()
+  assert.notEqual(timeline.update([old])[0].key,first[0].key)
+})
 
 test('IPv4 HTTPS, fingerprint and expiry are mandatory, network secrets are discarded', () => {
   assert.deepEqual(invitation(JSON.stringify({...qr,easytier:{secret:'unused'}})),qr)

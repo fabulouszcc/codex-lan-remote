@@ -1,6 +1,6 @@
 {
   "name": "entry",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "Codex LAN Remote",
   "main": "",
   "dependencies": { "libcodexet.so": "file:./src/main/cpp/types/libcodexet" }

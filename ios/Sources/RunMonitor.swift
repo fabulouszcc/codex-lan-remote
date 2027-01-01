@@ -46,6 +46,8 @@ struct ReminderPreferences: View {
     private var turn: String?
     private var start = Date()
     private var stage: Stage?
+    var observedVersion: Int?
+    private var lastActivityWrite: ContinuousClock.Instant?
     private var enabled: Bool { UserDefaults.standard.bool(forKey: "liveActivity") }
     private var alerts: Bool { UserDefaults.standard.bool(forKey: "turnAlerts") }
 
@@ -72,12 +74,15 @@ struct ReminderPreferences: View {
         } else { return }
         guard !Task.isCancelled else { return }
         let changed = stage != nil && stage != next
+        if next.ongoing, stage == next, enabled, let lastActivityWrite,
+           lastActivityWrite.duration(to: .now) < .seconds(20) { return }
         stage = next
         let content = ActivityContent(state: RunningAttributes.ContentState(stage: next, started: start),
                                       staleDate: next.ongoing ? Date().addingTimeInterval(55) : nil)
         if !enabled || !next.ongoing {
             await end(next.ongoing ? nil : content)
         } else if let activity {
+            lastActivityWrite = .now
             await activity.update(content)
         } else if !inBackground, ActivityAuthorizationInfo().areActivitiesEnabled {
             for previous in Activity<RunningAttributes>.activities {
@@ -85,6 +90,7 @@ struct ReminderPreferences: View {
             }
             guard !Task.isCancelled else { return }
             activity = try? Activity.request(attributes: RunningAttributes(), content: content)
+            lastActivityWrite = .now
         }
         if changed && inBackground && !Task.isCancelled && alerts && next != .working {
             let body = UNMutableNotificationContent()
@@ -99,9 +105,9 @@ struct ReminderPreferences: View {
 
     // Finish one outstanding read with bounded background time. There is no
     // background mode, network keepalive, select, command, or fabricated timer.
-    func finishRead(api: Gateway, chat: String, version: Int?) {
+    func finishRead(api: Gateway, chat: String) {
         stopRead()
-        guard turn != nil, enabled || alerts, let version else { return }
+        guard turn != nil, enabled || alerts, let version = observedVersion else { return }
         background = UIApplication.shared.beginBackgroundTask(withName: "Codex LAN 状态同步") { [weak self] in
             self?.stopRead()
         }
@@ -133,6 +139,7 @@ struct ReminderPreferences: View {
     private func end(_ content: ActivityContent<RunningAttributes.ContentState>? = nil) async {
         let previous = activity
         activity = nil
+        lastActivityWrite = nil
         await previous?.end(content, dismissalPolicy: content == nil ? .immediate : .after(Date().addingTimeInterval(20)))
     }
 }

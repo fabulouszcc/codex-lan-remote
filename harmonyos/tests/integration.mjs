@@ -5,7 +5,7 @@ import { request } from 'node:https'
 import { X509Certificate, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { Gateway, invitation, selected, operationFor, recommendation, lines } from '../entry/src/main/ets/gateway/Protocol.ts'
+import { ChatWindow, Gateway, invitation, selected, operationFor, recommendation, lines } from '../entry/src/main/ets/gateway/Protocol.ts'
 
 let raw = ''
 for await (const bytes of process.stdin) raw += bytes
@@ -49,7 +49,8 @@ const catalog = await gateway.catalog(p)
 assert.equal(catalog[0].id,'mobile-test')
 assert.equal(operationFor(await gateway.history(p, 'history-only')), '')
 await gateway.select(p, catalog[0].id)
-const first = selected(await gateway.state(p), 'mobile-test')
+const chat = new ChatWindow('mobile-test')
+const first = chat.apply(await gateway.state(p, chat.version, true))
 const hint = recommendation(first,'')
 assert.ok(hint.includes('\n'))
 assert.equal(recommendation(first,'草稿'),'')
@@ -64,7 +65,10 @@ await gateway.remove(p,first.id,upload)
 p.pending = {id:randomUUID(), threadId:first.id, op:operationFor(first)}
 assert.equal(await gateway.command(p,first,{op:'start',threadId:first.id,text:'回环验证',model:models.models[1].model,effort:'medium'}),'accepted')
 assert.equal(await gateway.receipt(p),'accepted')
-const last = selected(await gateway.state(p), 'mobile-test')
+const delta = await gateway.state(p, chat.version, true)
+assert.equal(delta.sync, 'delta')
+const last = chat.apply(delta)
+assert.equal(last.turns[0], first.turns[0])
 assert.deepEqual(lines(last.turns.at(-1)).map(l=>l.text), ['回环验证','OK'])
 assert.equal(recommendation(last,''),'')
 assert.equal(last.model,models.models[1].model)

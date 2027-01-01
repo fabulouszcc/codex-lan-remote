@@ -258,13 +258,64 @@ export class DesktopNativeClient extends EventEmitter {
     subscription.previous = { id: turn.id, items: turn.items };
   }
 
-  async refresh(threadId) {
+  // A phone holds this interest only while it is waiting on the selected
+  // conversation. Several viewers share the same timer and in-flight read.
+  watchThread(threadId) {
+    const sub = this.subscriptions.get(threadId);
+    if (!sub || !this.initialized || this.closed) return;
+    sub.viewers++;
+    if (sub.viewers === 1) this.scheduleRead(threadId, sub);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--sub.viewers === 0) this.scheduleRead(threadId, sub);
+    };
+  }
+
+  scheduleRead(threadId, sub) {
+    if (!this.initialized || this.closed || sub.loading || this.subscriptions.get(threadId) !== sub) return;
+    const now = Date.now();
+    let delay = sub.active ? this.pollMs : this.idlePollMs;
+    if (sub.retryAfterSend) delay = 0;
+    else if (sub.sentUntil > now) delay = Math.min(delay, 220);
+    else if (sub.viewers && sub.signature !== undefined) {
+      delay = Math.min(delay, sub.active ? (now - sub.lastChange < 4000 ? 300 : 600) : 900);
+    }
+    if (sub.idleKey) {
+      // Metadata checks must not postpone a full read, even on leaving the chat.
+      delay = Math.min(delay, Math.max(0, sub.lastFull + this.idlePollMs - sub.finished));
+    }
+    // Reattaching a long poll must not push the next read into the future.
+    const remaining = Math.max(0, delay - Math.max(0, now - sub.finished));
+    clearTimeout(sub.timer);
+    sub.timer = setTimeout(() => { void this.refresh(threadId, true).catch(() => {}); }, remaining);
+    sub.timer.unref();
+  }
+
+  async refresh(threadId, scheduled = false) {
     const subscription = this.subscriptions.get(threadId);
-    if (!subscription || subscription.loading) return subscription?.loading;
+    if (!subscription) return;
+    if (subscription.loading) {
+      // A manual refresh or command preflight cannot rely on metadata alone.
+      if (!scheduled) subscription.needFull = true;
+      return subscription.loading;
+    }
     clearTimeout(subscription.timer);
+    const afterSend = subscription.retryAfterSend;
+    subscription.retryAfterSend = false;
+    subscription.needFull = false;
     subscription.loading = (async () => {
+      const now = Date.now();
+      if (scheduled && !afterSend && subscription.viewers && subscription.idleKey &&
+          !(subscription.sentUntil > now) && now - subscription.lastFull < this.idlePollMs) {
+        const head = await this.read(threadId, false);
+        if (this.closed || this.subscriptions.get(threadId) !== subscription) return;
+        if (!subscription.needFull && JSON.stringify(head.thread) === subscription.idleKey) return;
+      }
       const value = await this.read(threadId);
       if (this.closed || this.subscriptions.get(threadId) !== subscription) return;
+      const previousTurn = subscription.previous?.id;
       if (value.turns?.length) await this.expandTurn(threadId, value.turns[0], subscription);
       else subscription.previous = undefined;
       if (this.closed || this.subscriptions.get(threadId) !== subscription) return;
@@ -280,8 +331,17 @@ export class DesktopNativeClient extends EventEmitter {
           .find(rows => Array.isArray(rows) && rows.length) || [],
       };
       subscription.active = state.threadRuntimeStatus?.type === 'active' || state.turns.at(-1)?.status === 'inProgress';
+      // As soon as a new turn appears, return to the normal viewing cadence.
+      // A read started before acknowledgement cannot confirm that write.
+      if (!subscription.retryAfterSend && subscription.previous?.id && subscription.previous.id !== previousTurn) {
+        subscription.sentUntil = 0;
+      }
+      subscription.lastFull = Date.now();
+      subscription.idleKey = !subscription.active && value.thread.updatedAt != null
+        ? JSON.stringify(value.thread) : undefined;
       const signature = JSON.stringify(state);
       if (signature === subscription.signature) return;
+      subscription.lastChange = Date.now();
       subscription.signature = signature;
       this.emit('threadState', { conversationId: threadId, change: {
         type: 'snapshot', revision: ++subscription.revision, conversationState: state,
@@ -291,23 +351,21 @@ export class DesktopNativeClient extends EventEmitter {
     catch (error) {
       if (this.subscriptions.get(threadId) === subscription) {
         subscription.signature = undefined;
+        subscription.idleKey = undefined;
+        subscription.sentUntil = 0;
         subscription.active = false;
         this.emit('threadUnavailable', { conversationId: threadId });
       }
       throw error;
     } finally {
       subscription.loading = null;
-      if (this.initialized && !this.closed && this.subscriptions.get(threadId) === subscription) {
-        // Schedule from completion, so slow reads never pile up.
-        subscription.timer = setTimeout(() => { void this.refresh(threadId).catch(() => {}); },
-          subscription.active ? this.pollMs : this.idlePollMs);
-        subscription.timer.unref();
-      }
+      subscription.finished = Date.now();
+      this.scheduleRead(threadId, subscription);
     }
   }
 
   async followThread(threadId) {
-    if (!this.subscriptions.has(threadId)) this.subscriptions.set(threadId, { revision: 0 });
+    if (!this.subscriptions.has(threadId)) this.subscriptions.set(threadId, { revision: 0, viewers: 0 });
     await this.refresh(threadId);
   }
 
@@ -352,7 +410,14 @@ export class DesktopNativeClient extends EventEmitter {
     catch (error) { throw Object.assign(error, { notDelivered:true }); }
     const result = await this.call('send_message_to_thread', args, threadId);
     if (result.threadId !== threadId) throw Error('桌面发送回执未确认，请刷新核对，勿自动重发');
-    void this.refresh(threadId).catch(() => {});
+    // A successful write may be acknowledged before the turn becomes visible.
+    // Read again even if a pre-write poll is still in flight. Never replay it.
+    const sub = this.subscriptions.get(threadId);
+    if (sub) {
+      sub.sentUntil = Date.now() + 4000;
+      if (sub.loading) sub.retryAfterSend = true;
+      else void this.refresh(threadId).catch(() => {});
+    }
     return result;
   }
 

@@ -56,7 +56,7 @@ final class ConversationViews {
         });
         return copy;
     }
-    View message(JSONObject data,boolean user,String threadId,RemoteApi api){
+    View message(JSONObject data,boolean user,String threadId,RemoteApi api,ReplyAnimator reply){
         String raw=data.optString("text");
         String content=user&&!raw.isEmpty()?ChatRows.bubbleText(raw):ChatRows.displayText(raw);
         JSONArray attachments=data.optJSONArray("files");
@@ -115,7 +115,7 @@ final class ConversationViews {
                 }
             }
             if(!content.isEmpty())attachments=MessageBody.add(context,body,content,colors.foreground,
-                colors.muted,attachments,ref->files.open(ref,threadId,api));
+                colors.muted,attachments,ref->files.open(ref,threadId,api),reply);
         }
         files.add(body,attachments,threadId,api);
         if(user&&!data.optString("delivery").isEmpty()){
@@ -139,6 +139,7 @@ final class ConversationViews {
                 actions.setContentDescription("回复时间 "+stamp);
             }
             wrapper.addView(actions);
+            if(reply!=null)reply.deferActions(actions);
         }
         return wrapper;
     }

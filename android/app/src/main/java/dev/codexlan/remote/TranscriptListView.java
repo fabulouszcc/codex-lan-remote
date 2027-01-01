@@ -29,6 +29,12 @@ final class TranscriptListView extends ListView {
         // ListView must finish recycling its current child array first.
         return !layingOut&&super.requestChildRectangleOnScreen(child,rect,immediate);
     }
+    // Let the next text layout absorb any new line without resetting ListView selection.
+    void followReply(){
+        snapToEnd=true;
+        retries=1;
+        requestLayout();
+    }
     void toBottom(){
         removeCallbacks(retry);
         if(getCount()==0){snapToEnd=false;return;}

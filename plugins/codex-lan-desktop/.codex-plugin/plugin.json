@@ -1,6 +1,6 @@
 {
   "name": "codex-lan-desktop",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "在 Codex 中设置手机远控，管理配对设备和已有网络或插件内置的 EasyTier。",
   "author": { "name": "Codex LAN Remote" },
   "mcpServers": "./.mcp.json",

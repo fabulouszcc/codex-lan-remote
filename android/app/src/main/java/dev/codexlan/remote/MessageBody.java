@@ -25,11 +25,14 @@ final class MessageBody {
     private final Context context;
     private final int foreground, muted, surface, border, accent;
     private final DocumentStyle.Links links;
+    private TextView prose;
+    private CharSequence styled;
 
     static JSONArray add(Context context,LinearLayout parent,String body,int foreground,int muted,
-                         JSONArray files,Consumer<JSONObject> open) {
+                         JSONArray files,Consumer<JSONObject> open,ReplyAnimator reply) {
         MarkdownFiles references=new MarkdownFiles(files);
         MessageBody renderer=new MessageBody(context,foreground,muted,references,open);
+        List<ReplyAnimator.Block> blocks=reply==null?null:new java.util.ArrayList<>();
         String previous="";
         for (MarkdownContent.Block block:MarkdownContent.blocks(body)) {
             int gap=previous.isEmpty()?0:block.kind.equals("heading")?18:
@@ -37,9 +40,17 @@ final class MessageBody {
             LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,
                 block.kind.equals("rule")?renderer.dp(1):-2);
             space.topMargin=renderer.dp(gap);
-            parent.addView(renderer.block(block),space);
+            renderer.prose=null;
+            renderer.styled=null;
+            View child=renderer.block(block);
+            parent.addView(child,space);
+            if(blocks!=null){
+                boolean atomic=renderer.prose==null||"table".equals(block.kind);
+                blocks.add(new ReplyAnimator.Block(child,atomic?null:renderer.prose,atomic?null:renderer.styled));
+            }
             previous=block.kind;
         }
+        if(reply!=null)reply.bind(parent,blocks);
         return references.remaining();
     }
 
@@ -68,6 +79,8 @@ final class MessageBody {
     private TextView rich(String source,int size) {
         TextView view=text(size,foreground);
         CharSequence content=DocumentStyle.render(source,accent,0x25888888,links);
+        prose=view;
+        styled=content;
         selectable(view,content);
         return view;
     }

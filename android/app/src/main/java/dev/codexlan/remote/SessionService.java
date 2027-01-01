@@ -23,6 +23,7 @@ public final class SessionService extends Service {
     // Preserve write-before-reopen ordering even on a quick A -> B -> A
     // switch, without making the main looper wait for encrypted disk I/O.
     private static final ExecutorService cacheLifecycle = Executors.newSingleThreadExecutor();
+    static final StatePoll statePoll = new StatePoll();
     private volatile Connection active;
     private ComputerStore store;
 
@@ -73,12 +74,19 @@ public final class SessionService extends Service {
 
     // Service commands and connection replacement run on the main thread.
     private void startConnection(JSONObject saved, String thread) throws Exception {
-        if (active != null) active.close();
+        Connection previous = active;
+        if (previous != null) previous.close();
+        // Switching transport does not invalidate the transcript. close() has
+        // already removed all live controls. Never transfer across a re-pair.
+        boolean reuse = previous != null && previous.restored && latest != null
+                && previous.api.fingerprint.equals(saved.optString("fingerprint"))
+                && previous.api.token.equals(saved.optString("token"));
+        JSONObject retained = reuse ? latest : null;
         latest = null;
         usage = null;
         usageComputer = "";
         message = "正在连接电脑";
-        active = new Connection(saved, thread);
+        active = new Connection(saved, thread, retained);
         active.start();
     }
 
@@ -100,6 +108,7 @@ public final class SessionService extends Service {
         final AtomicBoolean probing = new AtomicBoolean();
         volatile RemoteApi routeApi;
         final HistoryCache cache;
+        final PendingSave pendingSave = new PendingSave(cacheLifecycle, this::saveLatest);
         final ChatNotifications notifications;
         final ExecutorService worker = Executors.newFixedThreadPool(2);
         final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
@@ -107,7 +116,8 @@ public final class SessionService extends Service {
         final AtomicBoolean catalogLoading = new AtomicBoolean(), usageLoading = new AtomicBoolean();
         volatile RemoteApi pollApi, catalogApi, usageApi;
         volatile boolean closed;
-        boolean rememberedLan, connectionAnnounced, restored;
+        boolean rememberedLan, connectionAnnounced, restored, received, pollingStarted;
+        final java.util.concurrent.CountDownLatch historyLoaded = new java.util.concurrent.CountDownLatch(1);
         volatile long catalogFetchedAt, usageFetchedAt;
         long lastFailureProbe, lastLanProbe;
         volatile long refreshVersion;
@@ -117,14 +127,21 @@ public final class SessionService extends Service {
         long foregroundSyncedEpoch = -1;
         String foregroundSyncedSelection = "";
 
-        Connection(JSONObject saved, String thread) throws Exception {
+        Connection(JSONObject saved, String thread, JSONObject retained) throws Exception {
             lan = !ConnectionRoutes.ET.equals(saved.optString("networkMode"));
             api = new RemoteApi(saved.getString("address"), saved.getString("fingerprint"), saved.getString("token"), !lan);
             automatic = saved.optBoolean("autoRoute");
             String name = saved.optString("name", "Codex 电脑");
             cache = new HistoryCache(SessionService.this, api.fingerprint);
-            state = new JSONObject().put("computer",api.fingerprint).put("online",false);
             selection = thread == null ? "" : thread;
+            state = new JSONObject().put("computer",api.fingerprint).put("online",false)
+                    .put("connecting",true).put("selectedThreadId",selection);
+            if (retained != null && api.fingerprint.equals(retained.optString("computer"))) {
+                if (selection.isEmpty()) selection = retained.optString("selectedThreadId");
+                state = MobileState.restoreHistory(state, retained, selection, false);
+                restored = true;
+                historyLoaded.countDown();
+            }
             notifications = new ChatNotifications(SessionService.this, api.fingerprint, name);
         }
 
@@ -137,26 +154,47 @@ public final class SessionService extends Service {
             if (Build.VERSION.SDK_INT >= 34) startForeground(ChatNotifications.BACKGROUND_ID, notifications.background(), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
             else startForeground(ChatNotifications.BACKGROUND_ID, notifications.background());
             usageComputer = api.fingerprint;
-            cacheLifecycle.execute(this::restoreAndPoll);
+            // Enqueue restoration before any background save. The socket does
+            // not need to wait for the old connection's encrypted file writes.
+            synchronized (this) {
+                if (!restored) cacheLifecycle.execute(this::restoreHistory);
+                if (restored) publish();
+                startPolling();
+            }
         }
 
-        private void restoreAndPoll() {
+        // Called under the connection lock. With no explicit selection, only
+        // the saved history can identify the last chat; do not guess another.
+        private void startPolling() {
+            if (pollingStarted || (!restored && selection.isEmpty())) return;
+            pollingStarted = true;
+            worker.execute(this::poll);
+        }
+
+        private void restoreHistory() {
             if (!current()) return;
             JSONObject cached = null;
             try { cached = SessionTarget.offlineCache(cache.load(), api.fingerprint); }
-            catch (Exception damaged) { /* Still connect if the local cache cannot be read. */ }
+            catch (Exception damaged) { /* A damaged cache cannot block live access. */ }
             synchronized (this) {
                 if (!current()) return;
-                if (cached != null) {
-                    state = cached;
-                    // A selection made during decryption takes precedence.
-                    if (selection.isEmpty() && refreshVersion == 0) selection = cached.optString("selectedThreadId");
-                    // Revalidate the same ID on a new connection, even when it
-                    // was missing on the last successful sync.
+                try {
+                    if (cached != null) {
+                        if (selection.isEmpty() && refreshVersion == 0 && !received)
+                            selection = cached.optString("selectedThreadId");
+                        JSONObject next = MobileState.restoreHistory(state, cached, selection, received);
+                        if (next != state) {
+                            state = next;
+                            publish();
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Discard a malformed history without disturbing a live reply.
+                } finally {
+                    restored = true;
+                    historyLoaded.countDown();
+                    startPolling();
                 }
-                restored = true;
-                publish();
-                worker.execute(this::poll);
             }
         }
 
@@ -171,8 +209,18 @@ public final class SessionService extends Service {
             sendBroadcast(new Intent(UPDATE).setPackage(getPackageName()).putExtra("computer", api.fingerprint));
         }
 
-        private void save() throws Exception {
-            synchronized (cache) { if (current()) cache.save(state); }
+        private void saveLatest() {
+            // Snapshots are immutable. Save the newest one when this connection's
+            // turn arrives on the same serial executor as close and restore.
+            if (!current()) return;
+            try { cache.save(state); }
+            catch (Exception cacheError) {
+                synchronized (this) {
+                    if (!current() || !state.optBoolean("online")) return;
+                    message = "已连接，但本地历史保存失败";
+                    publish();
+                }
+            }
         }
 
         void close() {
@@ -183,7 +231,11 @@ public final class SessionService extends Service {
                 notifications.disconnected();
                 usage = null;
                 usageComputer = "";
-                try { latest = MobileState.offline(state); } catch (Exception ignored) { latest = null; }
+                try {
+                    JSONObject snapshot = MobileState.offline(state);
+                    snapshot.remove("connecting");
+                    latest = snapshot;
+                } catch (Exception ignored) { latest = null; }
             }
             cancelPoll();
             api.cancel();
@@ -200,9 +252,7 @@ public final class SessionService extends Service {
             // the empty placeholder. Capture this connection's own snapshot.
             JSONObject last = latest;
             if (restored && last != null) cacheLifecycle.execute(() -> {
-                synchronized (cache) {
-                    try { cache.save(last); } catch (Exception ignored) {}
-                }
+                try { cache.save(last); } catch (Exception ignored) {}
             });
         }
 
@@ -216,13 +266,14 @@ public final class SessionService extends Service {
                 missing = false;
                 refreshVersion++;
                 catalogFetchedAt = 0;
+                if (!pollingStarted) { startPolling(); return; }
             }
             cancelPoll();
         }
 
         private void cancelPoll() {
             RemoteApi poll = pollApi;
-            if (poll != null) poll.cancel();
+            if (poll != null) poll.retireRead();
         }
 
         void approve(String payload) {
@@ -305,7 +356,8 @@ public final class SessionService extends Service {
                 getMainExecutor().execute(()->{
                     if(obsolete(epoch,requested)||online!=state.optBoolean("online"))return;
                     try{
-                        if(!store.acceptProbe(saved,route.address,route.mode))return;
+                        if(ConnectionRoutes.checkingManualRoute(api.fingerprint)
+                                || !store.acceptProbe(saved,route.address,route.mode))return;
                         JSONObject next=store.load();
                         if(SessionTarget.matches(next,api.fingerprint,route.address,api.token,route.lan()))
                             startConnection(next,requested);
@@ -355,6 +407,9 @@ public final class SessionService extends Service {
                         publish();
                     }
                     if (changed) cancelPoll();
+                    // Avoid downloading the whole catalog while the cache is
+                    // still decrypting. This waits only on the catalog worker.
+                    historyLoaded.await();
                     for (int i = 0; i < rows.length() && selectedSynchronized(epoch); i++) {
                         JSONObject row = rows.getJSONObject(i);
                         String id = row.getString("id");
@@ -367,12 +422,12 @@ public final class SessionService extends Service {
                                 if (!current() || epoch != refreshVersion) return;
                                 state = MobileState.mergeHistory(state, history);
                             }
-                            if (i % 5 == 0) { save(); publish(); }
+                            if (i % 5 == 0) { pendingSave.request(); publish(); }
                         } catch (Exception unavailable) {
                             if (unavailable.getMessage() != null && unavailable.getMessage().contains("不支持")) break;
                         }
                     }
-                    save();
+                    pendingSave.request();
                     publish();
                 } catch (Exception ignored) {
                 } finally {
@@ -417,16 +472,19 @@ public final class SessionService extends Service {
                 // directory request fails, and keep polling the other chats.
                 missing = true;
                 state = MobileState.missingSelection(state, desired).put("online",true);
+                state.remove("connecting");
+                received = true;
                 refreshVersion++;
                 catalogFetchedAt = 0;
                 publish();
             }
-            save();
+            pendingSave.request();
         }
 
         private void poll() {
             String version = "", opened = "";
             long savedAt = 0, refreshed = refreshVersion;
+            long joinDeadline = android.os.SystemClock.elapsedRealtime() + 4500;
             while (current()) {
                 long epoch;
                 String desired;
@@ -457,9 +515,15 @@ public final class SessionService extends Service {
                         }
                         version = "";
                     }
-                    if (obsolete(epoch, desired)) continue;
-                    JSONObject incoming = polling.call("GET", "/v1/state?delta=1" +
-                        (version.isEmpty() ? "" : "&after=" + version), null, null);
+                    Runnable wake = polling::retireRead;
+                    String path;
+                    synchronized (this) {
+                        if (obsolete(epoch, desired)) continue;
+                        path = statePoll.begin(version, !waitingForChat && !desired.isEmpty(), wake);
+                    }
+                    JSONObject incoming;
+                    try { incoming = polling.call("GET", path, null, null); }
+                    finally { statePoll.finish(wake); }
                     if (obsolete(epoch, desired)) continue;
                     if (!waitingForChat && MobileState.selectionMissing(incoming, desired)) {
                         // A gateway restart can lose its per-device selection.
@@ -489,6 +553,7 @@ public final class SessionService extends Service {
                             foregroundSyncedEpoch = epoch;
                             foregroundSyncedSelection = selection;
                         }
+                        received = true;
                         message = "已连接";
                         alertsChanged = notifications.update(previous, merged);
                         if (!connectionAnnounced) { connectionAnnounced = true; notifications.connected(); }
@@ -496,25 +561,33 @@ public final class SessionService extends Service {
                     }
                     rememberConnectedLan();
                     checkRoutes(epoch,desired,true);
-                    if (alertsChanged || System.currentTimeMillis() - savedAt > 2000) {
-                        try { save(); savedAt = System.currentTimeMillis(); }
-                        catch (Exception cacheError) {
-                            synchronized (this) {
-                                if (!current()) return;
-                                message = "已连接，但本地历史保存失败";
-                                publish();
-                            }
-                        }
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (alertsChanged || savedAt == 0 || now - savedAt > 2000) {
+                        pendingSave.request();
+                        savedAt = now;
                     }
                     refreshCatalog(epoch);
                     refreshUsage();
                 } catch (Exception error) {
+                    // Visibility changes replace just the pending GET. Preserve
+                    // selection, delta baseline and the online status.
+                    if (polling.retired()) continue;
+                    // Local ET discovery can finish between two monitor ticks.
+                    // Retry only the pre-transport check, never a sent request.
+                    if (!lan && !received && error instanceof EasyTierService.Connecting
+                            && android.os.SystemClock.elapsedRealtime() < joinDeadline) {
+                        try { Thread.sleep(150); } catch (InterruptedException ignored) { return; }
+                        continue;
+                    }
                     version = "";
                     opened = "";
                     if (obsolete(epoch, desired)) continue;
                     synchronized (this) {
                         if (obsolete(epoch, desired)) continue;
-                        try { state = MobileState.offline(state); } catch (Exception ignored) {}
+                        try {
+                            state = MobileState.offline(state);
+                            state.remove("connecting");
+                        } catch (Exception ignored) {}
                         notifications.disconnected();
                         message = "连接中断，正在重连";
                         publish();

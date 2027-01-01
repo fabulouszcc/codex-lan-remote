@@ -8,7 +8,9 @@ struct ConversationView: View {
     let created: (Chat) -> Void
     @EnvironmentObject private var store: Store
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thread: Conversation?
+    @State private var reveal: ReplyReveal?
     @State private var connected = false
     @State private var error: String?
     @State private var revision = 0
@@ -26,7 +28,6 @@ struct ConversationView: View {
     @State private var actionSheet: ChatCommand?
     @State private var newChat = false
     @StateObject private var monitor = RunMonitor()
-    @State private var observedVersion: Int?
     @AppStorage("liveActivity") private var liveActivity = false
 
     private var active: Bool { connected && polling && !busy }
@@ -134,13 +135,16 @@ struct ConversationView: View {
             }
         }
         .onChange(of: phase) { _, next in
-            if next == .background { monitor.finishRead(api: api, chat: chat.id, version: observedVersion) }
+            if next != .active { reveal = nil }
+            if next == .background { monitor.finishRead(api: api, chat: chat.id) }
             if next == .active { monitor.stopRead() }
         }
+        .onChange(of: reduceMotion) { if reduceMotion { reveal = nil } }
         .onChange(of: liveActivity) { revision += 1 }
-        .onDisappear { monitor.close() }
+        .onDisappear { reveal = nil; monitor.close() }
         .task(id: polling ? revision : nil) {
             connected = false
+            reveal = nil
             guard polling else { return }
             await synchronize()
         }
@@ -160,7 +164,9 @@ struct ConversationView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(thread?.turns ?? []) { turn in
-                        TurnView(turn: turn, api: api, thread: chat.id).id(turn.id)
+                        TurnView(turn: turn, api: api, thread: chat.id,
+                                 reveal: polling && !reduceMotion && reveal?.turnID == turn.id ? reveal : nil)
+                            .equatable().id(turn.id)
                     }
                     if connected, let thread, thread.live, !thread.activeTurnId.isEmpty, !thread.waiting {
                         RunningStatus(thread: thread)
@@ -416,29 +422,42 @@ struct ConversationView: View {
     }
 
     private func synchronize() async {
+        var retryMilliseconds = 500
         while !Task.isCancelled && polling {
             do {
                 try await api.select(chat.id)
-                var version: Int?
+                var current = try await api.foregroundUpdate(chat.id)
+                guard !Task.isCancelled && polling else { return }
+                async let receipt: Void = store.reconcile(scope)
+                var previous: ChatUpdate?
                 while !Task.isCancelled && polling {
-                    let state = try await api.state(after: version)
-                    guard !Task.isCancelled && polling else { return }
-                    let selected = try state.selected(chat.id)
-                    thread = selected
-                    observedVersion = state.version
-                    connected = state.desktopConnected
-                    error = nil
-                    let initial = version == nil
-                    version = state.version
-                    await monitor.observe(selected, connected: connected)
-                    if initial { await store.reconcile(scope) }
+                    retryMilliseconds = 500
+                    // Keep the next poll open independently of both rendering and ActivityKit.
+                    let baseline = current
+                    async let next = api.foregroundUpdate(chat.id, after: baseline)
+                    let plan = ReplyReveal.next(from: previous, to: current, carrying: reveal,
+                                                reduceMotion: reduceMotion, now: ProcessInfo.processInfo.systemUptime)
+                    if reveal !== plan { reveal = plan }
+                    previous = current
+                    if thread != current.thread { thread = current.thread }
+                    if connected != current.connected { connected = current.connected }
+                    if error != nil { error = nil }
+                    monitor.observedVersion = current.version
+                    await monitor.observe(current.thread, connected: current.connected)
+                    current = try await next
                 }
+                _ = await receipt
             } catch {
                 guard !Task.isCancelled && polling else { return }
                 connected = false
+                reveal = nil
                 self.error = LANError.message(error)
                 if case LANError.request(let status) = error, [401, 403, 404].contains(status) { return }
-                try? await Task.sleep(for: .seconds(5))
+                let transient = (error as? URLError).map {
+                    [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains($0.code)
+                } ?? false
+                try? await Task.sleep(for: .milliseconds(transient ? retryMilliseconds : 5_000))
+                retryMilliseconds = min(5_000, retryMilliseconds * 2)
             }
         }
     }

@@ -39,6 +39,7 @@ export class DesktopClient extends EventEmitter {
     }
   }
   close() { this.closed = true; this.client?.close(); }
+  watchThread(threadId) { return this.client?.watchThread?.(threadId); }
   enableThreadControl(threadId) {
     this.options.controlThreadIds = [...new Set([...(this.options.controlThreadIds || []), threadId])];
     this.client?.enableThreadControl(threadId);

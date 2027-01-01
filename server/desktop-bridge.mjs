@@ -384,6 +384,10 @@ export class DesktopBridge extends EventEmitter {
       turns:await this.backgroundHistoryReader.turns(threadId,{limit:10}),questions:[],approvals:[],attentionRequests:[],
       queueReadable:false,queuedMessages:[],activeTurnId:''};
   }
+  watchThread(id) {
+    const entry = this.entries.get(id);
+    if (!this.closed && entry && this.listed(entry)) return this.client?.watchThread?.(id);
+  }
   async openThread(id) {
     const existing = this.entries.get(id);
     // Explicitly configured chats and newly created chats work even before

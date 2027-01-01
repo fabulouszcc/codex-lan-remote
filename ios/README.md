@@ -2,7 +2,7 @@
 
 从同一局域网、已接入的 EasyTier 网络，或编译了 ET 核心的 App 连接电脑插件。SwiftUI 客户端面向 iOS 18 及以上的 iPhone。
 
-**已有 IPA**　[下载 0.7.0 未签名真机包](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v0.7.0/codex-lan-0.7.0-ios-arm64-unsigned.ipa)，按[自签安装教程](../README.md#ios-sign)操作。IPA 包含内置 EasyTier 和锁屏实时活动扩展，不能在模拟器中运行。
+**已有 IPA**　[下载 1.0.0 未签名真机包](https://github.com/fabulouszcc/codex-lan-remote/releases/download/v1.0.0/codex-lan-1.0.0-ios-arm64-unsigned.ipa)，按[自签安装教程](../README.md#ios-sign)操作。IPA 包含内置 EasyTier 和锁屏实时活动扩展，不能在模拟器中运行。
 
 <a name="device-sign"></a>
 
@@ -10,7 +10,7 @@
 
 这条路径从源码编译，Apple 账户只在 Xcode 中登录。
 
-1. 在 Mac 上下载[项目源码](https://github.com/fabulouszcc/codex-lan-remote/archive/refs/tags/v0.7.0.zip)并解压。需要内置 EasyTier 时先按下方[编译步骤](#编译)生成 `iphoneos` 目标的库。只用局域网或手机已有网络时可以跳过。
+1. 在 Mac 上下载[项目源码](https://github.com/fabulouszcc/codex-lan-remote/archive/refs/tags/v1.0.0.zip)并解压。需要内置 EasyTier 时先按下方[编译步骤](#编译)生成 `iphoneos` 目标的库。只用局域网或手机已有网络时可以跳过。
 2. 在 Xcode 的 Settings → Accounts 中添加自己的 Apple 账户。打开 `ios/CodexLAN.xcodeproj`，选择 **CodexLAN** 方案。
 3. 在左侧选中项目，分别点开 **CodexLAN** 和 **CodexActivity** 两个 target 的 Signing & Capabilities。都开启 **Automatically manage signing**，选择同一个 Team。个人免费账户选择 Personal Team。
 4. 将主程序标识改成自己唯一可用的 Bundle ID，例如 `com.example.yourname.codexlan`，扩展使用同一标识加 `.activity`。请把示例中的域名和用户名换成自己的值。如果扩展签名失败，先检查两个标识和 Team。
@@ -58,15 +58,15 @@ bash scripts/build-mobile-et.sh iphoneos
 
 ### 打包未签名真机 IPA
 
-维护者可在包含 `v0.7.0` 标签的 Git 仓库中运行下列命令。使用 [EasyTier v2.7.0 源码](https://github.com/EasyTier/EasyTier/tree/v2.7.0)，将 `ETROOT` 设为解压后的绝对路径。发布构建请使用不含空格的源码、Cargo 缓存和输出路径。
+维护者可在包含 `v1.0.0` 标签的 Git 仓库中运行下列命令。使用 [EasyTier v2.7.0 源码](https://github.com/EasyTier/EasyTier/tree/v2.7.0)，将 `ETROOT` 设为解压后的绝对路径。发布构建请使用不含空格的源码、Cargo 缓存和输出路径。
 
 ```sh
 ET_RELEASE=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   CARGO_PROFILE_RELEASE_OPT_LEVEL=1 bash scripts/build-mobile-et.sh iphoneos
-bash scripts/package-unsigned-ios.sh 0.7.0
+bash scripts/package-unsigned-ios.sh 1.0.0
 ```
 
-[打包脚本](../scripts/package-unsigned-ios.sh)从版本标签提取客户端，使用本地构建的 ARM64 库，核对主程序和扩展，再将 IPA 写到 `.local/releases/v0.7.0/`。只给自己的手机安装时，直接运行 Xcode 工程即可。
+[打包脚本](../scripts/package-unsigned-ios.sh)从版本标签提取客户端，使用本地构建的 ARM64 库，核对主程序和扩展，再将 IPA 写到 `.local/releases/v1.0.0/`。只给自己的手机安装时，直接运行 Xcode 工程即可。
 
 ## 数据与测试
 

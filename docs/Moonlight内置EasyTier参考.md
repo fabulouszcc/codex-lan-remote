@@ -21,7 +21,7 @@
 
 ## 本项目的采用范围
 
-Android 0.7.0 使用该固定提交的未修改 EasyTier 二进制，独立编写 Java 配置、应用内组网和聊天代码，没有复制 Moonlight 的应用控制器或 UI 实现。`scripts/prepare-easytier.ps1` 下载和校验这两个库；构建所用文件位于被忽略的 `.local/native/easytier/`。APK 附带参考仓库提供的 EasyTier LGPL-3.0/GPL-3.0 许可文本，并提供来源入口。
+Android 1.0.0 使用该固定提交的未修改 EasyTier 二进制，独立编写 Java 配置、应用内组网和聊天代码，没有复制 Moonlight 的应用控制器或 UI 实现。`scripts/prepare-easytier.ps1` 下载和校验这两个库；构建所用文件位于被忽略的 `.local/native/easytier/`。APK 附带参考仓库提供的 EasyTier LGPL-3.0/GPL-3.0 许可文本，并提供来源入口。
 
 参考仓库的应用源码是 GPL-3.0；它为 EasyTier 提供独立许可说明。当前没有确认这两个预编译库对应的 EasyTier 上游精确源码提交，不能标为官方某个版本的自行编译产物。原生库的完整源码对应关系和可复现构建仍待补齐。
 

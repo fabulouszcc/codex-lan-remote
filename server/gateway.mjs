@@ -119,14 +119,20 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
   };
   let version = 0, fileReads = 0, historyReads = 0;
   const waiters = new Set();
-  let publishTimer;
-  // Full mobile snapshots are coalesced; never resend the last 50 turns per token.
+  let publishTimer, lastPublished = -Infinity;
+  const publish = () => {
+    publishTimer = null;
+    lastPublished = performance.now();
+    version++;
+    for (const wake of [...waiters]) wake();
+  };
+  // Wake a waiting phone immediately after a quiet period. A burst of
+  // desktop patches still produces a bounded number of mobile snapshots.
   const changed = () => {
     if (publishTimer) return;
-    publishTimer = setTimeout(() => {
-      publishTimer = null; version++;
-      for (const wake of [...waiters]) wake();
-    }, 250);
+    const remaining = 120 - (performance.now() - lastPublished);
+    if (remaining <= 0) return publish();
+    publishTimer = setTimeout(publish, remaining);
     publishTimer.unref();
   };
   bridge.on('changed', changed);
@@ -268,10 +274,18 @@ export function createGateway({ tls, bridge, uploads = new MobileAttachments(), 
       if (request.method === 'GET' && url.pathname === '/v1/state') {
         if (url.searchParams.get('after') === String(version) && (url.searchParams.get('delta') !== '1' || syncWindows.has(sessionHash))) {
           if (waiters.size >= 32) throw fail(429, '连接过多');
-          await new Promise(resolve => {
-            const done = () => { clearTimeout(timer); waiters.delete(done); response.off('close', done); resolve(); };
-            const timer = setTimeout(done, 20000); waiters.add(done); response.once('close', done);
-          });
+          // Only the server-side, authorized selection is eligible. Do not
+          // hold priority after a cancelled request, disconnect or timeout.
+          const selected = selections.get(sessionHash);
+          const release = selected && url.searchParams.get('live') === '1'
+            ? bridge.watchThread?.(selected) : undefined;
+          try {
+            await new Promise(resolve => {
+              const done = () => { clearTimeout(timer); waiters.delete(done); response.off('close', done); resolve(); };
+              const timer = setTimeout(done, 20000); waiters.add(done); response.once('close', done);
+            });
+          } finally { release?.(); }
+          if (response.destroyed) return;
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {

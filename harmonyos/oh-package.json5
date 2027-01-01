@@ -1,7 +1,7 @@
 {
   "modelVersion": "5.0.0",
   "name": "codex-lan",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "Codex LAN Remote for HarmonyOS NEXT",
   "dependencies": {},
   "devDependencies": {}

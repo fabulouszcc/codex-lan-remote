@@ -223,6 +223,43 @@ test('uncertain failures are cached and never replayed automatically', async t =
   assert.equal(f.bridge.count, 1);
 });
 
+test('only paired foreground waiters accelerate the selected chat, including cancellation', {timeout:6000}, async t => {
+  const f=await fixture(t),token=await f.pair(),headers={authorization:'Bearer '+token};
+  const watches=[], starts=new EventEmitter();
+  f.bridge.watchThread=id=>{
+    const watch={id,released:0};
+    watches.push(watch);
+    starts.emit('watch');
+    return ()=>{watch.released++; starts.emit('released');};
+  };
+  assert.equal((await f.request('GET','/v1/state?live=1&after=0')).status,401);
+  await f.request('POST','/v1/select',{threadId:'allowed-chat'},headers);
+  const first=await f.request('GET','/v1/state?delta=1&live=1',undefined,headers);
+  assert.equal(watches.length,0);
+  const path='/v1/state?delta=1&live=1&threadId=other&after=';
+  const started=once(starts,'watch');
+  const waiting=f.request('GET',path+first.data.version,undefined,headers);
+  await started;
+  assert.deepEqual(watches,[{id:'allowed-chat',released:0}]);
+  f.bridge.emit('changed');
+  const second=await waiting;
+  assert.equal(second.data.sync,'delta');
+  assert.equal(watches[0].released,1);
+
+  const watching=once(starts,'watch'),released=once(starts,'released');
+  const aborted=https.get({hostname:'127.0.0.1',port:f.gateway.server.address().port,
+    path:path+second.data.version,ca:certificate.toString(),headers});
+  aborted.on('error',()=>{});
+  await watching;
+  aborted.destroy();
+  await released;
+  assert.equal(watches[1].released,1);
+  const background=f.request('GET','/v1/state?delta=1&after='+second.data.version,undefined,headers);
+  setTimeout(()=>f.bridge.emit('changed'),30);
+  await background;
+  assert.equal(watches.length,2);
+});
+
 test('long poll wakes on state changes; revoked sessions lose access', async t => {
   const f = await fixture(t); const token = await f.pair(); const headers = { authorization: `Bearer ${token}` };
   const state = await f.request('GET', '/v1/state', undefined, headers);

@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { image } from '@kit.ImageKit'
-import { FileRef, Line, TimelineRow } from '../gateway/Protocol'
-import { Block, Part, markdown } from '../gateway/Markdown'
+import { FileRef, Line, TimelineRow, ReplyStart } from '../gateway/Protocol'
+import { Block, Part, markdown, ReplyReveal } from '../gateway/Markdown'
 import { decodeImage } from '../gateway/Media'
 
 @Component
@@ -57,10 +57,48 @@ export struct Message {
   show: (file: FileRef) => void = () => {}
   @Prop dark: boolean
   @State private expanded: boolean = false
-  private blocks: Block[] = []
+  start?: ReplyStart
+  onGrow: () => void = () => {}
+  @Prop @Watch('updateReply') latest: string
+  @Prop @Watch('updateReply') active: boolean
+  @State private blocks: Block[] = []
+  private reveal?: ReplyReveal
+  private timer: number = -1
 
   aboutToAppear(): void {
-    if (!this.row.tools) this.blocks = markdown(this.row.text)
+    if (!this.start) {
+      if (!this.row.tools) this.blocks = markdown(this.row.text)
+      return
+    }
+    // A delayed mount after scrolling back must not replay a cached suffix.
+    const fresh = this.active && Date.now() - this.start.at < 400
+    this.reveal = new ReplyReveal(fresh ? this.start.prefix : this.latest, this.row.phase === 'commentary')
+    this.updateReply()
+  }
+
+  aboutToDisappear(): void {
+    clearTimeout(this.timer)
+    this.reveal = undefined
+  }
+
+  private updateReply(): void {
+    if (!this.reveal) return
+    this.reveal.append(this.latest, Date.now())
+    clearTimeout(this.timer)
+    if (!this.active) this.reveal.finish()
+    this.paintReply()
+  }
+
+  private paintReply(): void {
+    if (!this.reveal) return
+    const now = Date.now()
+    const pending = this.reveal.advance(now)
+    this.blocks = this.reveal.frame(now)
+    this.timer = pending ? setTimeout(() => this.paintReply(), this.reveal.delay(now)) : -1
+  }
+
+  private tint(part: Part, color: string): string {
+    return part.alpha === undefined ? color : '#' + part.alpha.toString(16).padStart(2, '0') + color.slice(1)
   }
 
   private muted(): string { return this.dark ? '#AAA9AD' : '#66666B' }
@@ -103,14 +141,15 @@ export struct Message {
       Text() {
         ForEach(block.parts, (part: Part) => {
           if (part.href) {
-            Span(part.text).fontColor(this.link()).decoration({type: TextDecorationType.Underline, color: this.link()})
+            Span(part.text).fontColor(this.tint(part, this.link()))
+              .decoration({type: TextDecorationType.Underline, color: this.tint(part, this.link())})
               .onClick(() => this.openLink(part.href || ''))
           } else {
             Span(part.text).fontWeight(part.style === 'strong' || block.kind === 'heading' ? FontWeight.Bold : FontWeight.Normal)
               .fontStyle(part.style === 'italic' ? FontStyle.Italic : FontStyle.Normal)
               .fontFamily(part.style === 'code' ? 'monospace' : 'HarmonyOS Sans')
               .decoration({type: part.style === 'strike' ? TextDecorationType.LineThrough : TextDecorationType.None})
-              .fontColor(block.kind === 'quote' ? this.muted() : this.ink())
+              .fontColor(this.tint(part, block.kind === 'quote' ? this.muted() : this.ink()))
           }
         })
       }.fontSize(block.kind === 'heading' ? 19 : 16).lineHeight(block.kind === 'heading' ? 28 : 24)
@@ -164,5 +203,8 @@ export struct Message {
       }
     }.alignItems(this.row.user ? HorizontalAlign.End : HorizontalAlign.Start)
       .width('100%').padding({top: this.row.tools ? 2 : 8, bottom: this.row.tools ? 2 : 7})
+      .onSizeChange((before: SizeOptions, after: SizeOptions) => {
+        if (this.active && before.height !== after.height) this.onGrow()
+      })
   }
 }

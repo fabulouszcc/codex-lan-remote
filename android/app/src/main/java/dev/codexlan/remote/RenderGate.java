@@ -4,7 +4,15 @@ package dev.codexlan.remote;
 final class RenderGate {
     private boolean running;
     private int appliedRevision=-1;
-    boolean begin(){if(running)return false;running=true;return true;}
+    private long nextStart;
+    // Render the first event immediately, coalescing only bursts of updates.
+    long delay(long now) { return Math.max(0, nextStart - now); }
+    boolean begin(long now) {
+        if (running) return false;
+        running = true;
+        nextStart = now + 48;
+        return true;
+    }
     boolean complete(int revision,boolean samePage){
         running=false;
         if(!samePage||revision<=appliedRevision)return false;

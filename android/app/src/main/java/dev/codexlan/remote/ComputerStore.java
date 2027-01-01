@@ -7,6 +7,10 @@ import org.json.JSONObject;
 /** Serializes read-modify-write across the activity, pairing worker and sync service. */
 final class ComputerStore {
     private static final Object LOCK = new Object();
+    // Writes are serialized under LOCK. Readers can cheaply detect unchanged
+    // profiles without touching the Android keystore on each UI update.
+    private static volatile long revision;
+    static long revision() { return revision; }
     private final Context context;
     private final SecureSession storage;
 
@@ -35,6 +39,7 @@ final class ComputerStore {
             java.util.Map<String,String> before=profiles.etTargets();
             if (!change.apply(profiles)) return false;
             storage.save(profiles.json());
+            revision++;
             if(!before.equals(profiles.etTargets()))EasyTierService.refreshTargets();
             return true;
         }
@@ -84,8 +89,10 @@ final class ComputerStore {
         update(profiles -> { profiles.remove(fingerprint); return true; });
     }
 
-    boolean changeAddress(String fingerprint, String expectedAddress, String newAddress, String mode, boolean automatic) throws Exception {
-        return update(profiles -> profiles.changeAddress(fingerprint, expectedAddress, newAddress, mode, automatic));
+    boolean acceptVerifiedRoute(String fingerprint, String token, String expectedAddress, boolean wasAutomatic,
+                                String newAddress, String mode, boolean automatic) throws Exception {
+        return update(profiles -> profiles.acceptVerifiedRoute(fingerprint, token, expectedAddress, wasAutomatic,
+                newAddress, mode, automatic));
     }
 
     boolean acceptProbe(JSONObject previous, String address, String mode) throws Exception {
